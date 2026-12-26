@@ -181,44 +181,42 @@ You do not need to run `source .venv/bin/activate` when using `uv run ...`; uv a
 
 ### Speech Recognition Models (for auto-subtitles)
 
-The Web UI's auto-subtitle feature uses models placed under `data/models/`:
+The Web UI's auto-subtitle feature uses models placed under `data/models/`. All ASR models run on [speech.cpp](https://github.com/nyosegawa/speech.cpp); pick one with `model:` in `config/asr.yaml`.
 
-- `silero_vad.onnx` — voice activity detection (downloaded)
-- `parakeet-tdt-0.6b-ja.gguf` — Japanese ASR for parakeet.cpp (converted from `nvidia/parakeet-tdt_ctc-0.6b-ja`)
-- `nemotron-3.5-asr-streaming-0.6b.gguf` — multilingual RNNT streaming ASR for parakeet.cpp (downloaded prebuilt from `mudler/parakeet-cpp-gguf`); this is the **default** model in `config/asr.yaml`
+| File | Model key | Notes |
+|---|---|---|
+| `silero_vad.onnx` | — | voice activity detection |
+| `speech.cpp/Haas-629M-ja-v1.5-Q8_0.gguf` | `haas-ja-v1.5` (**default**) | Japanese with punctuation, 0.68 GB |
+| `speech.cpp/parakeet-tdt_ctc-0.6B-ja-Q8_0.gguf` | `parakeet-tdt-0.6b-ja` | Japanese, 0.66 GB |
+| `speech.cpp/nemotron-3.5-asr-streaming-0.6B-Q8_0.gguf` | `nemotron-3.5-asr-streaming-0.6b` | multilingual, 0.68 GB |
+| `speech.cpp/Qwen3-ASR-1.7B-Q8_0.gguf` | `qwen3-asr-1.7b` | multilingual, 2.18 GB |
 
-Install them with one script:
+Install them with one script. It downloads ready-made GGUF files at pinned revisions and checks their SHA-256:
 
 ```bash
 ./scripts/install_models.sh
+
+# Only the default model (Haas-ja-v1.5)
+INSTALL_PARAKEET_JA=0 INSTALL_NEMOTRON=0 INSTALL_QWEN_ASR=0 ./scripts/install_models.sh
 ```
 
-This downloads `silero_vad.onnx`; converts `nvidia/parakeet-tdt_ctc-0.6b-ja` to GGUF via `scripts/convert_ja_gguf.sh` (needs Python + torch/NeMo; runs once on the host); downloads the prebuilt nemotron GGUF; and downloads the Qwen3-ASR GGUFs. The nemotron checkpoint is **not** converted locally — its prompt-conditioned RNNT reference class is unreleased in PyPI NeMo, so the already-converted parakeet.cpp-format GGUF from `mudler/parakeet-cpp-gguf` is downloaded instead.
+GGUF files made for parakeet.cpp or llama.cpp do not work with speech.cpp. If you have files from an earlier version directly under `data/models/` (`parakeet-tdt-0.6b-ja.gguf`, `nemotron-3.5-asr-streaming-0.6b.gguf`, `Qwen3-ASR-1.7B-Q8_0.gguf`, `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`), they are no longer used and can be deleted.
 
-Skip any of them with `INSTALL_PARAKEET_JA=0`, `INSTALL_NEMOTRON=0`, or `INSTALL_QWEN_ASR=0`. For parakeet-ja, set `PARAKEET_GGUF_URL` to download a prebuilt GGUF instead of converting. For nemotron, pick a quantized variant with `NEMOTRON_GGUF_FILE` (e.g. `nemotron-3.5-asr-streaming-0.6b-q8_0.gguf`) or override the source entirely with `NEMOTRON_GGUF_URL`:
+The models are mounted into the container via `./data:/app/data` (not baked into the image). Override the directory with `MODELS_DIR`, or individual paths with `SILERO_VAD_ONNX` / `SPEECH_CPP_MODEL`. If the model selected in `config/asr.yaml` is absent, recording/playback still works — only subtitles are disabled.
+
+#### ASR runtime (local runs only)
+
+The Docker image already contains the `speech` command. **When running locally without Docker, install it:**
 
 ```bash
-# Only the default (nemotron) model, smaller q8_0 quant
-INSTALL_PARAKEET_JA=0 INSTALL_QWEN_ASR=0 \
-  NEMOTRON_GGUF_FILE=nemotron-3.5-asr-streaming-0.6b-q8_0.gguf \
-  ./scripts/install_models.sh
+./scripts/install_speech_cli.sh
 ```
 
-The models are mounted into the container via `./data:/app/data` (not baked into the image). Override the directory with `MODELS_DIR`, or individual paths with `SILERO_VAD_ONNX` / `PARAKEET_MODEL`. If the model selected in `config/asr.yaml` is absent, recording/playback still works — only subtitles are disabled.
+On x86-64 Linux and Apple silicon macOS this downloads the official speech.cpp binary and checks its SHA-256. Elsewhere it builds from source, which needs `git`, a C++17 compiler and `cmake` (a `cmake` wheel is fetched via `uv` if it is missing). The Web UI auto-detects the result at `.cache/speech.cpp/bin/speech`; to use another build, export `SPEECH_CPP_BIN`.
 
-#### ASR runtime CLIs (local runs only)
+On Linux the script picks the Vulkan build when the Vulkan loader is installed, and the CPU build otherwise (`SPEECH_BUILD=cpu|vulkan|source` overrides it). With `device: auto` in `config/asr.yaml`, a usable GPU is preferred. In our measurements an RTX 2060 SUPER was 3 to 8 times faster than the CPU, while an integrated GPU ran at about half the CPU's speed. If you only have an integrated GPU, try `device: cpu` as well. The Docker image runs on the CPU.
 
-The ASR backends shell out to native CLI binaries. With Docker these are built by the image (`parakeet-cli` and `llama-mtmd-cli`), so nothing extra is needed. **When running locally without Docker, build them yourself:**
-
-```bash
-# parakeet-cli — for the parakeet_cpp backend (default Japanese ASR)
-./scripts/install_parakeet_cli.sh
-
-# llama-mtmd-cli — for the llama_mtmd backend (Qwen3-ASR, etc.)
-./scripts/install_llama_cli.sh
-```
-
-Each script clones and builds under `.cache/parakeet.cpp/` / `.cache/llama.cpp/`, and the Web UI auto-detects the resulting binaries. To point at a custom build instead, export `PARAKEET_CPP_BIN` / `LLAMA_MTMD_BIN`. The scripts need `git` and `cmake` (a `cmake` wheel is fetched via `uv` if it is missing). These steps are not required for Docker runs.
+See [docs/asr_models.md](docs/asr_models.md) for the models and how to migrate from earlier versions, and [docs/asr_benchmark.md](docs/asr_benchmark.md) for speed and accuracy measurements (both in Japanese).
 
 ---
 
@@ -310,7 +308,8 @@ FMRadioStation-JP/
 │   │   └── static/                #   JS/CSS
 │   └── paths.py                   # Config/data/cache path resolution
 ├── config/                        # Runtime YAML (tunnels/asr/vad)
-├── scripts/                       # Model/CLI install helpers (install_models.sh, convert_ja_gguf.sh, install_parakeet_cli.sh, install_llama_cli.sh)
+├── scripts/                       # Model/CLI install helpers (install_models.sh, install_speech_cli.sh)
+├── docs/                          # design, REST API, ASR models and benchmarks
 ├── tests/                         # pytest suite
 ├── data/                          # Models (data/models) + state.json (mounted, not baked in)
 ├── log/                           # Log output directory

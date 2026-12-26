@@ -3,13 +3,13 @@
 silero-vad の ``get_speech_timestamps`` を torch 非依存で再現した
 ``asr_core.vad.get_speech_timestamps`` でファイル全体の発話区間を検出し
 （threshold / min_speech_duration_ms / min_silence_duration_ms / speech_pad_ms /
-max_speech_duration_s は ``config/vad.yaml`` 由来）、各区間を parakeet-cli で認識して
+max_speech_duration_s は ``config/vad.yaml`` 由来）、各区間を ASR backend で認識して
 WebVTT のキューとして書き出す。区間の開始・終了サンプルがそのまま再生時刻
 （``audio.currentTime``）にアラインメントできる。
 
 検出パラメータは ``asr_core.config.ASRConfig`` 経由で ``config/vad.yaml`` から読む。
-ASR 実行は ``build_backend(config)`` が選択モデルの backend（parakeet_cpp / llama_mtmd）を
-生成して再利用する（バイナリ／モデルの解決・1 区間ごとの subprocess 呼び出しは backend が担う）。
+ASR 実行は ``build_backend(config)`` が選択モデルの backend を生成し、1 ファイルの全区間で
+同じ backend（speech.cpp の常駐ワーカー）を使い回してから閉じる。
 """
 import os
 
@@ -120,14 +120,17 @@ def transcribe_wav_to_vtt(
         logger.info(f"フォールバック: RMS フィルタ後 {len(speech)} 区間")
 
     cues: list[tuple[float, float, str]] = []
-    for seg in speech:
-        start, end = int(seg["start"]), int(seg["end"])
-        chunk = samples[start:end]
-        if chunk.shape[0] == 0:
-            continue
-        text = backend.transcribe(chunk, sample_rate)
-        if text:
-            cues.append((start / sample_rate, end / sample_rate, text))
+    try:
+        for seg in speech:
+            start, end = int(seg["start"]), int(seg["end"])
+            chunk = samples[start:end]
+            if chunk.shape[0] == 0:
+                continue
+            text = backend.transcribe(chunk, sample_rate)
+            if text:
+                cues.append((start / sample_rate, end / sample_rate, text))
+    finally:
+        backend.close()
     if not cues:
         raise RuntimeError(
             "字幕を生成できませんでした（発話が検出されないか認識結果が空でした）"

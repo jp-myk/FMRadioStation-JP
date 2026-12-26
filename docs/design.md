@@ -16,7 +16,7 @@ sequenceDiagram
     participant SDR as RTL-SDR ハードウェア<br/>(_sdr_lock 排他)
     participant FIFO as /tmp/radio_stream_*.pcm<br/>名前付き FIFO
     participant WAV as recordings/*.wav<br/>録音中ファイル
-    participant asr as asr_core<br/>ThreadedASRSession<br/>(VAD→Segmenter→parakeet.cpp)
+    participant asr as asr_core<br/>ThreadedASRSession<br/>(VAD→Segmenter→speech.cpp)
 
     Browser->>webui: GET /stream/{station_id}?asr=1<br/>（asr=0 でこのリクエストの字幕を抑止）
 
@@ -56,7 +56,7 @@ sequenceDiagram
         end
     end
 
-    Note over asr: ThreadedASRSession（feed/poll/stop）内: VAD(silero) → SpeechSegmenter<br/>→ 既定バックエンド parakeet.cpp(subprocess) → final テキストを _asr_transcript に蓄積
+    Note over asr: ThreadedASRSession（feed/poll/stop）内: VAD(silero) → SpeechSegmenter<br/>→ speech.cpp の常駐ワーカー(別プロセス) → final テキストを _asr_transcript に蓄積
 
     par 自動字幕ポーリング（再生中、別リクエストで並行）
         loop 1.5 秒間隔（onConnected〜stopStream）
@@ -104,8 +104,9 @@ sequenceDiagram
 
 - ライブ／タイムシフト両分岐で `_start_asr(station_id)` を呼び、`transcoder` に `on_pcm=_on_pcm` を渡す（リクエストの `asr=0` 指定時は渡さない）
 - `feed()` が ffmpeg に送るのと同じ PCM チャンクを `_on_pcm` がタップ → `ThreadedASRSession.feed()` へ給餌し、`poll()` 結果を `_asr_transcript` に蓄積。`ThreadedASRSession` は背景 asyncio ループ上の `asr_core.StreamingASRService`（`push_audio()/get_results()/aclose()`）を駆動する同期ファサード
-- `asr_core` 内部: silero-vad → `SpeechSegmenter`（無音 300ms / 最大 18s で確定。値は `config/vad.yaml`）→ 既定バックエンド parakeet.cpp（`parakeet-tdt-0.6b-ja`、`config/asr.yaml`）→ final テキスト
-  - バックエンド／モデルは `config/asr.yaml` で切替可能（nemotron は parakeet_cpp 経由、Qwen3-ASR は llama_mtmd 経由）。既定は parakeet.cpp
+- `asr_core` 内部: silero-vad → `SpeechSegmenter`（無音 300ms / 最大 18s で確定。値は `config/vad.yaml`）→ speech.cpp の常駐ワーカー（既定 `haas-ja-v1.5`、`config/asr.yaml`）→ final テキスト
+  - モデルは `config/asr.yaml` で切替可能（いずれも speech.cpp で動く。[asr_models.md](asr_models.md) 参照）。ワーカーは配信開始時に裏でモデルを読み込み、局の切替・停止時に終了する
+  - VAD が発話を検出しない間は、一定以上の音量がある音声を 10 秒ごとに区切って認識する（`live_fallback_segment_sec`）。発話の途中では字幕が重複するため区切らない
 - ブラウザは `onConnected` 後に `GET /api/transcript/{station_id}?since=N` を 1.5 秒間隔でポーリングし、新セグメントを下部の字幕パネルへ追記する（配信の MP3 ストリームとは別リクエスト）
   - レスポンスは `{station_id, available, enabled, active, segments, cursor}`。`available` は ASR セッション稼働中か、`enabled` は `ASR_ENABLED` の状態。要求局が現在の配信局と異なる場合は `active:false, segments:[], cursor:0` を返す
-- silero モデル / parakeet バイナリ未設置や依存欠如では `_start_asr` が握りつぶされ、**字幕は出ないが配信は正常**（graceful degradation、`ASR_ENABLED=0` で無効化可）
+- silero モデル / speech.cpp バイナリ未設置や依存欠如では `_start_asr` が握りつぶされ、**字幕は出ないが配信は正常**（graceful degradation、`ASR_ENABLED=0` で無効化可）

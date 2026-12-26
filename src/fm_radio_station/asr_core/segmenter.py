@@ -55,6 +55,11 @@ class SpeechSegmenter:
         self._speech_frames = 0
         self._trailing_silence_samples = 0  # 末尾の連続無音サンプル数（speech_pad 用）
 
+    @property
+    def in_speech(self) -> bool:
+        """発話区間を蓄積している途中か（確定・破棄されるまで True）。"""
+        return self._in_speech
+
     def process_frame(self, frame: np.ndarray, prob: float) -> list[SpeechSegment]:
         """1 フレームを処理し、このフレームで確定したセグメントを返す（通常 0 or 1 件）。"""
         frame = np.ascontiguousarray(frame, dtype=np.int16)

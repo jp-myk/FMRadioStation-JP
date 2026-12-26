@@ -36,7 +36,7 @@ def models_dir() -> Path:
 
 
 def cache_dir() -> Path:
-    """ローカルビルド成果物（parakeet.cpp / llama.cpp）の置き場。"""
+    """ローカルに導入したバイナリ（speech.cpp）の置き場。"""
     env = os.environ.get("CACHE_DIR")
     return Path(env) if env else _base() / ".cache"
 

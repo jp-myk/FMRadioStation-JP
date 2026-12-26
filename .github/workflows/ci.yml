@@ -26,7 +26,7 @@ jobs:
       - name: Validate compose config
         run: docker compose --profile cli --profile web config -q
 
-      # 同一 Dockerfile の多段ビルド（parakeet.cpp / llama.cpp の C++ ビルドを含む）が
+      # 同一 Dockerfile の多段ビルド（speech.cpp の C++ ビルドを含む）が
       # 通ることを検証する。service を 1 つ指定すれば profile に関わらずビルドされる。
       # /dev/bus/usb デバイスは build には不要（up/run のみ必要）。
       - name: Build image via docker compose

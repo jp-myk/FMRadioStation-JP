@@ -115,3 +115,51 @@ def test_energetic_audio_falls_back_to_fixed_segment_when_vad_misses_speech():
     assert results[0].segment_id == 0
     assert results[0].text == "text1"
     assert results[0].t_end > results[0].t_start
+
+
+def test_long_speech_is_not_also_sent_as_fallback_segments():
+    """発話が固定長フォールバックより長く続いても、同じ音声を二重に認識しない。"""
+    async def run():
+        cfg = ASRConfig(
+            context_sec=0.0,
+            max_segment_sec=6.0,
+            live_fallback_segment_sec=1.0,
+            live_fallback_min_rms=300.0,
+        )
+        async with StreamingASRService(cfg, vad=FakeVad(), backend=FakeBackend()) as svc:
+            await svc.push_audio(_pcm(8000, 16000 * 4))
+            await svc.push_audio(_pcm(0, 16000))
+        return await svc.get_results()
+
+    results = asyncio.run(run())
+    assert len(results) == 1
+    assert results[0].t_start == 0.0
+    assert results[0].t_end > 4.0
+
+
+def test_backend_is_preloaded_and_closed():
+    class RecordingBackend(FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self.events = []
+
+        def start(self):
+            self.events.append("start")
+            raise RuntimeError("事前読み込みの失敗ではサービスを止めない")
+
+        def transcribe(self, samples, sample_rate):
+            self.events.append("transcribe")
+            return "x"
+
+        def close(self):
+            self.events.append("close")
+
+    async def run():
+        backend = RecordingBackend()
+        cfg = ASRConfig(context_sec=0.0)
+        async with StreamingASRService(cfg, vad=FakeVad(), backend=backend) as svc:
+            await svc.push_audio(_pcm(8000, 16000))
+        return backend.events
+
+    # 終端で flush された区間を認識し終えてから閉じる
+    assert asyncio.run(run()) == ["start", "transcribe", "close"]

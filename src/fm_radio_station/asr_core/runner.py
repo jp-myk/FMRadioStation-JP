@@ -72,10 +72,17 @@ class ThreadedASRSession:
     def stop(self) -> None:
         """service を閉じてループスレッドを停止する（同期）。"""
         if self._service is not None:
+            closing = self._run_coro(self._service.aclose())
             try:
-                self._run_coro(self._service.aclose()).result(timeout=10.0)
+                closing.result(timeout=10.0)
             except Exception:
-                pass
+                # 残りの認識が長引いている。backend を止めれば待ちの区間も即座に終わるので、
+                # ASR プロセスを残さずに閉じ切れる。
+                self._service.close_backend()
+                try:
+                    closing.result(timeout=5.0)
+                except Exception:
+                    pass
             self._service = None
         self._shutdown_loop()
         self._started = False

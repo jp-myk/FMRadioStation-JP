@@ -1,6 +1,6 @@
 """file_transcribe（録音ファイル → WebVTT バッチ）の検証。
 
-torch / silero / 実バイナリは不要。発話区間検出（_detect_speech）と parakeet-cli
+torch / silero / 実バイナリは不要。発話区間検出（_detect_speech）と ASR
 バックエンドをモックし、WebVTT 整形・区間→キュー変換・起動ガードを確認する。
 """
 import os
@@ -48,7 +48,7 @@ def _fake_backend(available=True, transcribe=None):
 
 
 def test_transcribe_raises_when_backend_unavailable():
-    cfg = ASRConfig(parakeet_bin="nope", parakeet_model="m.gguf")
+    cfg = ASRConfig(speech_bin="nope", speech_model="m.gguf")
     with mock.patch("fm_radio_station.asr_core.file_transcribe.build_backend", _fake_backend(available=False)):
         try:
             ft.transcribe_wav_to_vtt("/tmp/x.wav", "/tmp/x.vtt", cfg)
@@ -59,7 +59,7 @@ def test_transcribe_raises_when_backend_unavailable():
 
 
 def test_available_requires_backend_and_vad_onnx():
-    cfg = ASRConfig(parakeet_bin="parakeet-cli", parakeet_model="m.gguf")
+    cfg = ASRConfig(speech_bin="speech", speech_model="m.gguf")
     # backend 利用可 ＋ vad onnx 実在 → True
     with mock.patch("fm_radio_station.asr_core.file_transcribe.build_backend", _fake_backend(available=True)), \
          mock.patch("fm_radio_station.asr_core.file_transcribe.os.path.exists", return_value=True):
@@ -75,7 +75,7 @@ def test_available_requires_backend_and_vad_onnx():
 
 
 def test_transcribe_wav_to_vtt_end_to_end_mocked():
-    cfg = ASRConfig(parakeet_bin="parakeet-cli", parakeet_model="m.gguf")
+    cfg = ASRConfig(speech_bin="speech", speech_model="m.gguf")
     samples = np.zeros(16000 * 5, dtype=np.int16)  # 5s 相当
     # 公式 get_speech_timestamps が返す形（サンプルインデックス）
     regions = [{"start": 16000, "end": 32000}, {"start": 48000, "end": 64000}]
@@ -97,3 +97,20 @@ def test_transcribe_wav_to_vtt_end_to_end_mocked():
     assert "00:00:01.000 --> 00:00:02.000\nこんにちは" in body
     assert "00:00:03.000 --> 00:00:04.000\n世界" in body
     assert body.index("こんにちは") < body.index("世界")
+
+
+def test_backend_is_closed_even_when_transcription_fails():
+    backend = mock.Mock(available=True)
+    backend.transcribe.side_effect = RuntimeError("boom")
+    samples = np.zeros(16000, dtype=np.int16)
+    with tempfile.NamedTemporaryFile(suffix=".wav") as wav, \
+         mock.patch("fm_radio_station.asr_core.file_transcribe.build_backend", return_value=backend), \
+         mock.patch("fm_radio_station.asr_core.file_transcribe.read_wav_int16", return_value=(samples, 16000)), \
+         mock.patch("fm_radio_station.asr_core.file_transcribe._detect_speech", return_value=[{"start": 0, "end": 16000}]):
+        try:
+            ft.transcribe_wav_to_vtt(wav.name, wav.name + ".vtt", ASRConfig(speech_model="m.gguf"))
+        except RuntimeError as e:
+            assert "boom" in str(e)
+        else:
+            raise AssertionError("RuntimeError が送出されるべき")
+    backend.close.assert_called_once()

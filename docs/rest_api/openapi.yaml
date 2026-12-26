@@ -477,7 +477,7 @@ paths:
       tags: [transcription]
       summary: 録音ファイルの字幕生成を開始する（非同期）
       description: |
-        録音済み WAV ファイルを parakeet-cli / llama-mtmd-cli で一括文字起こしし、
+        録音済み WAV ファイルを speech.cpp で一括文字起こしし、
         WebVTT サイドカー（`<base>.vtt`）を生成する。処理は単一ワーカーで直列実行される。
 
         **`filename` パラメータ**: FastAPI の `path` 型パラメータ（パス区切り対応）だが、
@@ -510,7 +510,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
-          description: 字幕生成が利用不可（parakeet-cli / モデル未設定）
+          description: 字幕生成が利用不可（speech.cpp のバイナリ / モデル未設定）
           content:
             application/json:
               schema:
@@ -943,7 +943,7 @@ components:
           description: VTT サイドカーファイルが存在するか
         available:
           type: boolean
-          description: バッチ字幕生成が利用可能か（parakeet-cli / llama-mtmd-cli が設定済みか）
+          description: バッチ字幕生成が利用可能か（speech.cpp のバイナリとモデルが設定済みか）
 
     # ── Schedule ────────────────────────────────────────────
     ScheduleForm:

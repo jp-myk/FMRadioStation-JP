@@ -24,6 +24,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+from loguru import logger
 
 from fm_radio_station.asr_core.asr import ASRBackend, build_backend
 from fm_radio_station.asr_core.config import ASRConfig
@@ -71,6 +72,8 @@ class StreamingASRService:
             self._backend = build_backend(self._cfg)
         self._segmenter = SpeechSegmenter(self._cfg)
         self._executor = ThreadPoolExecutor(max_workers=1)
+        # モデルの読み込みは待たない。最初の認識は同じ 1 スレッドで順番を待つ。
+        self._executor.submit(self._preload_backend)
         self._input_q = asyncio.Queue()
         self._results_q = asyncio.Queue()
         self._consumer = asyncio.create_task(self._consume())
@@ -89,7 +92,21 @@ class StreamingASRService:
             await asyncio.gather(*self._asr_tasks, return_exceptions=True)
         if self._executor is not None:
             self._executor.shutdown(wait=True)
+        self.close_backend()
         self._started = False
+
+    def close_backend(self) -> None:
+        """backend を解放する。どのスレッドからでも呼べ、認識中なら打ち切る。"""
+        if self._backend is not None:
+            self._backend.close()
+
+    def _preload_backend(self) -> None:
+        """Load the model ahead of the first segment; a failure is retried by transcribe()."""
+        assert self._backend is not None
+        try:
+            self._backend.start()
+        except Exception as e:
+            logger.warning(f"[asr_core] ASR モデルの事前読み込みに失敗しました: {e}")
 
     async def __aenter__(self) -> "StreamingASRService":
         """Start the service and return self for use as an async context manager."""
@@ -155,7 +172,9 @@ class StreamingASRService:
             self._reset_fallback_buffer()
         for seg in finalized:
             self._dispatch(seg)
-        if not finalized:
+        # 発話の途中では固定長に切らない。その音声は VAD の区間として確定するので、
+        # ここでも認識に回すと字幕が重複する。
+        if not finalized and not self._segmenter.in_speech:
             self._maybe_dispatch_fallback()
         self._samples_seen += frame.shape[0]
 
