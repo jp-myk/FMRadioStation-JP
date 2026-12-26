@@ -181,44 +181,42 @@ command -v uv
 
 ### 音声認識モデル（字幕生成用）
 
-Web UI の自動字幕機能は `data/models/` に置くモデルを使います:
+Web UI の自動字幕機能は `data/models/` に置くモデルを使います。ASR モデルはすべて [speech.cpp](https://github.com/nyosegawa/speech.cpp) で動き、`config/asr.yaml` の `model:` で選びます。
 
-- `silero_vad.onnx` — 音声区間検出（ダウンロード）
-- `parakeet-tdt-0.6b-ja.gguf` — parakeet.cpp 用の日本語 ASR（`nvidia/parakeet-tdt_ctc-0.6b-ja` から変換）
-- `nemotron-3.5-asr-streaming-0.6b.gguf` — parakeet.cpp 用の多言語 RNNT ストリーミング ASR（`mudler/parakeet-cpp-gguf` から変換済みをダウンロード）。`config/asr.yaml` の**既定モデル**
+| ファイル | モデルのキー | 備考 |
+|---|---|---|
+| `silero_vad.onnx` | — | 音声区間検出 |
+| `speech.cpp/Haas-629M-ja-v1.5-Q8_0.gguf` | `haas-ja-v1.5`（**既定**） | 日本語・句読点つき、0.68GB |
+| `speech.cpp/parakeet-tdt_ctc-0.6B-ja-Q8_0.gguf` | `parakeet-tdt-0.6b-ja` | 日本語、0.66GB |
+| `speech.cpp/nemotron-3.5-asr-streaming-0.6B-Q8_0.gguf` | `nemotron-3.5-asr-streaming-0.6b` | 多言語、0.68GB |
+| `speech.cpp/Qwen3-ASR-1.7B-Q8_0.gguf` | `qwen3-asr-1.7b` | 多言語、2.18GB |
 
-次のスクリプトでまとめて用意できます:
+次のスクリプトでまとめて用意できます。リビジョンを固定した変換済み GGUF をダウンロードし、SHA-256 を検証します:
 
 ```bash
 ./scripts/install_models.sh
+
+# 既定モデル（Haas-ja-v1.5）だけを取得
+INSTALL_PARAKEET_JA=0 INSTALL_NEMOTRON=0 INSTALL_QWEN_ASR=0 ./scripts/install_models.sh
 ```
 
-`silero_vad.onnx` はダウンロードし、`nvidia/parakeet-tdt_ctc-0.6b-ja` は `scripts/convert_ja_gguf.sh` で GGUF へ変換します（Python + torch/NeMo を使用、ホスト側で一度だけ）。nemotron は変換済み GGUF をダウンロードし、Qwen3-ASR の本体 GGUF と mmproj も既定でダウンロードします。nemotron は**ローカル変換しません** — プロンプト条件付き RNN-T の参照クラスが公開 NeMo(PyPI) に無いため、parakeet.cpp が変換・公開した `mudler/parakeet-cpp-gguf` の GGUF を取得します。
+parakeet.cpp や llama.cpp 用の GGUF は speech.cpp では使えません。以前の版で `data/models/` 直下に置いたファイル（`parakeet-tdt-0.6b-ja.gguf`、`nemotron-3.5-asr-streaming-0.6b.gguf`、`Qwen3-ASR-1.7B-Q8_0.gguf`、`mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`）はもう使わないので、削除してかまいません。
 
-それぞれ `INSTALL_PARAKEET_JA=0` / `INSTALL_NEMOTRON=0` / `INSTALL_QWEN_ASR=0` で個別にスキップできます。parakeet-ja は `PARAKEET_GGUF_URL` を指定すると変換せず DL に切り替わります。nemotron は `NEMOTRON_GGUF_FILE` で量子化版（例 `nemotron-3.5-asr-streaming-0.6b-q8_0.gguf`）を選べ、`NEMOTRON_GGUF_URL` で取得元を完全に上書きできます:
+各モデルは `./data:/app/data` でコンテナにマウントされます（イメージには焼きません）。保存先は `MODELS_DIR`、個別パスは `SILERO_VAD_ONNX` / `SPEECH_CPP_MODEL` で上書きできます。`config/asr.yaml` で選択中のモデルが無い場合でも録音・再生は継続し、字幕のみ無効化されます。
+
+#### ASR ランタイム（ローカル実行時のみ）
+
+Docker イメージには `speech` コマンドが同梱されています。**Docker を使わずローカルで直接動かす場合は、次で導入してください:**
 
 ```bash
-# 既定（nemotron）モデルだけを小さい q8_0 量子化版で取得
-INSTALL_PARAKEET_JA=0 INSTALL_QWEN_ASR=0 \
-  NEMOTRON_GGUF_FILE=nemotron-3.5-asr-streaming-0.6b-q8_0.gguf \
-  ./scripts/install_models.sh
+./scripts/install_speech_cli.sh
 ```
 
-各モデルは `./data:/app/data` でコンテナにマウントされます（イメージには焼きません）。保存先は `MODELS_DIR`、個別パスは `SILERO_VAD_ONNX` / `PARAKEET_MODEL` で上書きできます。`config/asr.yaml` で選択中のモデルが無い場合でも録音・再生は継続し、字幕のみ無効化されます。
+x86-64 Linux と Apple Silicon の macOS では、speech.cpp の公式バイナリをダウンロードして SHA-256 を検証します。それ以外ではソースからビルドします（`git`・C++17 コンパイラ・`cmake` が必要。`cmake` が無ければ `uv` 経由で取得します）。導入先の `.cache/speech.cpp/bin/speech` は Web UI が自動検出します。別のビルドを使う場合は `SPEECH_CPP_BIN` を export してください。
 
-#### ASR ランタイム CLI（ローカル実行時のみ）
+Linux では Vulkan ローダがあれば Vulkan 版、無ければ CPU 版を選びます（`SPEECH_BUILD=cpu|vulkan|source` で上書き可）。`config/asr.yaml` の `device: auto` は、使える GPU があれば GPU を選びます。手元の測定では RTX 2060 SUPER は CPU の 3〜8 倍速く、内蔵 GPU は CPU の約半分の速度でした。内蔵 GPU しかない場合は `device: cpu` も試してください。Docker イメージは CPU で動きます。
 
-ASR バックエンドはネイティブ CLI バイナリを呼び出します。Docker 実行時はイメージのビルド時に同梱される（`parakeet-cli` と `llama-mtmd-cli`）ため追加作業は不要です。**Docker を使わずローカルで直接動かす場合は、これらを自分でビルドしてください:**
-
-```bash
-# parakeet-cli — parakeet_cpp バックエンド用（既定の日本語 ASR）
-./scripts/install_parakeet_cli.sh
-
-# llama-mtmd-cli — llama_mtmd バックエンド用（Qwen3-ASR など）
-./scripts/install_llama_cli.sh
-```
-
-各スクリプトは `.cache/parakeet.cpp/` / `.cache/llama.cpp/` 配下に clone・ビルドし、生成されたバイナリは Web UI が自動検出します。別の場所のビルドを使う場合は `PARAKEET_CPP_BIN` / `LLAMA_MTMD_BIN` を export してください。ビルドには `git` と `cmake` が必要です（`cmake` が無ければ `uv` 経由で取得します）。Docker 実行時は本手順は不要です。
+モデルの違いと旧版からの移行手順は [docs/asr_models.md](docs/asr_models.md)、速度と精度の測定結果は [docs/asr_benchmark.md](docs/asr_benchmark.md) にあります。
 
 ---
 
@@ -310,7 +308,8 @@ FMRadioStation-JP/
 │   │   └── static/                #   JS/CSS
 │   └── paths.py                   # 設定/データ/キャッシュのパス解決
 ├── config/                        # 実行時 YAML（tunnels/asr/vad）
-├── scripts/                       # モデル取得・変換／CLI ビルド（install_models.sh, convert_ja_gguf.sh, install_parakeet_cli.sh, install_llama_cli.sh）
+├── scripts/                       # モデル取得・ASR ランタイム導入（install_models.sh, install_speech_cli.sh）
+├── docs/                          # 設計・REST API・音声認識モデルとベンチマーク
 ├── tests/                         # pytest suite
 ├── data/                          # モデル(data/models) と state.json（マウント・イメージ非同梱）
 ├── log/                           # ログ保存先

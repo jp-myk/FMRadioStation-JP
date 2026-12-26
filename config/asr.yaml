@@ -1,41 +1,46 @@
 # ASR（音声認識）モデルの設定（asr_core が読み込む）
 # model: で使うモデルを選択。models: に各モデルのプロファイルを定義する。
-# 各プロファイルは backend を宣言する（省略時は parakeet_cpp）。GGUF は data/models/ に置く
-# （MODELS_DIR で一括変更、個別パスは env で上書き可）。
 #
-# backend:
-#   parakeet_cpp … mudler/parakeet.cpp の parakeet-cli。filename(gguf)/decoder/language。
-#                  個別パス上書き: PARAKEET_MODEL。
-#   llama_mtmd   … llama.cpp の llama-mtmd-cli（音声マルチモーダル）。filename(本体 gguf)/
-#                  mmproj(音声エンコーダ gguf)/language/prompt。個別パス上書き:
-#                  QWEN_ASR_MODEL / QWEN_ASR_MMPROJ。
+# 推論はすべて speech.cpp（https://github.com/nyosegawa/speech.cpp）の常駐ワーカーで行う。
+#   バイナリ … scripts/install_speech_cli.sh で導入（env SPEECH_CPP_BIN で上書き可）
+#   モデル   … scripts/install_models.sh で data/models/speech.cpp/ に取得
+#              （MODELS_DIR で一括変更、env SPEECH_CPP_MODEL で GGUF を直接指定可）
+#
+# プロファイルの項目:
+#   backend  … speech_cpp
+#   filename … GGUF のパス（data/models からの相対）。speech.cpp 用に変換されたものだけが使える。
+#   language … BCP-47 タグ（ja など）または auto（自動判定）
+#   options  … speech.cpp の要求オプション。`speech info <GGUF>` で一覧できる。
 asr:
-  model: parakeet-tdt-0.6b-ja  # ↓ models: のキーから選ぶ
+  model: haas-ja-v1.5  # ↓ models: のキーから選ぶ
+  device: auto  # auto（GPU があれば GPU）| gpu | cpu | `speech devices` が表示する名前
+  threads: 0    # CPU スレッド数。0 で自動
   # ライブ配信向けフォールバック。silero-vad が放送音声を発話判定できず
   # 「認識待機中」のままになる場合、十分な音量がある区間を固定長で ASR に渡す。
   live_fallback_segment_sec: 10.0
   live_fallback_min_rms: 300.0
   models:
-    parakeet-tdt-0.6b-ja:          # 日本語専用・TDT/CTC ハイブリッド
-      backend: parakeet_cpp
-      filename: parakeet-tdt-0.6b-ja.gguf
-      decoder: tdt
+    haas-ja-v1.5:                  # 日本語専用・句読点つき（Third Intelligence）
+      backend: speech_cpp
+      filename: speech.cpp/Haas-629M-ja-v1.5-Q8_0.gguf
       language: ja
-    nemotron-3.5-asr-streaming-0.6b:  # 多言語・RNNT・ストリーミング
-      backend: parakeet_cpp
-      filename: nemotron-3.5-asr-streaming-0.6b.gguf
-      # parakeet-cli の --decoder は ctc|tdt のみ受け付ける（rnnt は無効）。RNN-T モデルは
-      # decoder を空にして --decoder を省略し、デフォルトデコーダに任せる。ランタイムは
-      # arch=rnnt から自動で rnnt_greedy を選ぶ（NeMo の cur_decoder='rnnt' に一致）。
-      decoder: ""
-      # 多言語モデルなので --lang は BCP-47 ロケール（ja ではなく ja-JP、prompt index 10）。
-      # bare 'ja' は "unknown target_lang 'ja'" で弾かれる。
-      language: ja-JP
-    qwen3-asr-1.7b:                # Alibaba Qwen3-ASR（多言語）を llama.cpp で実行
-      # ggml-org/Qwen3-ASR-1.7B-GGUF（Q8_0）。本体 + mmproj(音声エンコーダ) の 2 ファイルが必須。
-      # CPU 動作可だが 0.6B モデルより重い。language は Qwen 流儀の言語名（英語表記。空で auto）。
-      backend: llama_mtmd
-      filename: Qwen3-ASR-1.7B-Q8_0.gguf
-      mmproj: mmproj-Qwen3-ASR-1.7B-Q8_0.gguf
-      language: Japanese
-      prompt: ""
+      options:
+        # verbatim: 言ったとおり（フィラー・言い直しを含む） / intended: それらを除いて整える
+        transcript_mode: verbatim
+        # 固有名詞の補正。1 行に 1 語、「表記=読み,読み」。
+        # keywords: |
+        #   Haas=ハース
+    parakeet-tdt-0.6b-ja:          # 日本語専用（NVIDIA）
+      backend: speech_cpp
+      filename: speech.cpp/parakeet-tdt_ctc-0.6B-ja-Q8_0.gguf
+      language: ja
+    nemotron-3.5-asr-streaming-0.6b:  # 多言語（NVIDIA）
+      backend: speech_cpp
+      filename: speech.cpp/nemotron-3.5-asr-streaming-0.6B-Q8_0.gguf
+      language: ja
+    qwen3-asr-1.7b:                # 多言語（Alibaba）。0.6B 級のモデルより重い
+      backend: speech_cpp
+      filename: speech.cpp/Qwen3-ASR-1.7B-Q8_0.gguf
+      language: auto               # 日本語に固定するなら ja
+      options:
+        prompt: ""                 # 出てきそうな固有名詞・用語

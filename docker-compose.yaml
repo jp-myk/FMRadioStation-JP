@@ -28,12 +28,10 @@ services:
       dockerfile: DockerFile
     environment:
       TZ: Asia/Tokyo
-      # ASR（字幕生成）: parakeet.cpp(parakeet-cli) バイナリ。
+      # ASR（字幕生成）: speech.cpp の speech コマンド。
       # VAD onnx と ASR gguf は MODELS_DIR(=data/models マウント) から参照する
-      # （イメージ非同梱。silero_vad.onnx / parakeet-tdt-0.6b-ja.gguf を data/models に置く）。
-      PARAKEET_CPP_BIN: /usr/local/bin/parakeet-cli
-      # llama_mtmd backend（Qwen3-ASR）用。本体/mmproj GGUF は MODELS_DIR から参照。
-      LLAMA_MTMD_BIN: /usr/local/bin/llama-mtmd-cli
+      # （イメージ非同梱。scripts/install_models.sh で data/models に取得する）。
+      SPEECH_CPP_BIN: /usr/local/bin/speech
       MODELS_DIR: /app/data/models
     command:
       - radio-webui

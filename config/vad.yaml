@@ -10,5 +10,5 @@ vad:
 
   # --- ASR セグメント化の補助設定 ---
   frame_samples: 512             # ライブ用 VAD フレーム長（16kHz で 512=32ms）
-  max_speech_duration_s: 18      # 1 セグメントの上限秒（parakeet は発話単位入力を要する）
+  max_speech_duration_s: 18      # 1 セグメントの上限秒（長い区間では Haas / Parakeet が文を落とすことがある）
   context_sec: 0.5               # ライブで語頭欠落を防ぐ前方文脈 pre-roll（秒）

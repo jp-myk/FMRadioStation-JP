@@ -2,7 +2,7 @@
 
 WebUI 側からは ``ASRConfig()`` で既定値、あるいは個別フィールドを上書きして使う。
 VAD パラメータは ``config/vad.yaml`` から読み込む（無ければ組み込み既定値に
-フォールバック）。parakeet.cpp のバイナリ・モデルパスは環境変数で解決する。
+フォールバック）。speech.cpp のバイナリ・モデルパスは環境変数で上書きできる。
 """
 import copy
 import os
@@ -46,41 +46,36 @@ _VAD = _load_vad_config()
 
 
 # config/asr.yaml が無い／読めないときの組み込み既定値（キーは asr.yaml と対応）。
-# model: 使用モデル名（models のキー）。models: モデルごとのプロファイル。
-# 各プロファイルは backend を宣言する（省略時は parakeet_cpp）。
-# - parakeet_cpp: mudler/parakeet.cpp の parakeet-cli。filename(gguf)/decoder/language。
-#   parakeet-tdt は日本語専用 TDT/CTC、nemotron は多言語 RNNT ストリーミング。
-# - llama_mtmd: llama.cpp の llama-mtmd-cli（音声マルチモーダル）。filename(本体 gguf)/
-#   mmproj(音声エンコーダ gguf)/language/prompt。qwen3-asr は Alibaba の transformers 系 ASR を
-#   ggml-org/Qwen3-ASR-1.7B-GGUF(Q8_0) で CPU 実行する。
+# model: 使用モデル名（models のキー）。device / threads: speech.cpp の実行デバイスと CPU スレッド数。
+# models: モデルごとのプロファイル。filename は MODELS_DIR からの相対パス、language は
+# BCP-47 タグか auto、options は speech.cpp の要求オプション。
 _ASR_DEFAULTS = {
-    "model": "parakeet-tdt-0.6b-ja",
+    "model": "haas-ja-v1.5",
+    "device": "auto",
+    "threads": 0,
     "live_fallback_segment_sec": 10.0,
     "live_fallback_min_rms": 300.0,
     "models": {
+        "haas-ja-v1.5": {
+            "backend": "speech_cpp",
+            "filename": "speech.cpp/Haas-629M-ja-v1.5-Q8_0.gguf",
+            "language": "ja",
+            "options": {"transcript_mode": "verbatim"},
+        },
         "parakeet-tdt-0.6b-ja": {
-            "backend": "parakeet_cpp",
-            "filename": "parakeet-tdt-0.6b-ja.gguf",
-            "decoder": "tdt",
+            "backend": "speech_cpp",
+            "filename": "speech.cpp/parakeet-tdt_ctc-0.6B-ja-Q8_0.gguf",
             "language": "ja",
         },
         "nemotron-3.5-asr-streaming-0.6b": {
-            # decoder 空 = --decoder 省略。parakeet-cli は ctc|tdt のみ受け付け、RNN-T は
-            # デフォルトデコーダ（arch=rnnt → rnnt_greedy）で動く。多言語モデルのため
-            # language は BCP-47 ロケール ja-JP（bare 'ja' は不可）。詳細は config/asr.yaml。
-            "backend": "parakeet_cpp",
-            "filename": "nemotron-3.5-asr-streaming-0.6b.gguf",
-            "decoder": "",
-            "language": "ja-JP",
+            "backend": "speech_cpp",
+            "filename": "speech.cpp/nemotron-3.5-asr-streaming-0.6B-Q8_0.gguf",
+            "language": "ja",
         },
         "qwen3-asr-1.7b": {
-            # llama.cpp の llama-mtmd-cli で本体 gguf + mmproj(音声エンコーダ) を使う。
-            # language は Qwen 流儀の言語名（英語表記）。空なら auto 検出。詳細は config/asr.yaml。
-            "backend": "llama_mtmd",
-            "filename": "Qwen3-ASR-1.7B-Q8_0.gguf",
-            "mmproj": "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
-            "language": "Japanese",
-            "prompt": "",
+            "backend": "speech_cpp",
+            "filename": "speech.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
+            "language": "auto",
         },
     },
 }
@@ -90,7 +85,7 @@ def _load_asr_config() -> dict:
     """``config/asr.yaml`` の ``asr:`` セクションを読み込む。
 
     ファイルが無い／壊れている場合は ``_ASR_DEFAULTS`` にフォールバックする
-    （VAD 設定と同じ方針）。``models`` はプロファイル単位でマージし、既定の 2 モデルを
+    （VAD 設定と同じ方針）。``models`` はプロファイル単位でマージし、既定のモデルを
     残したまま yaml 側の上書き・追加を反映する。
     """
     path = paths.asr_config_file()
@@ -101,7 +96,7 @@ def _load_asr_config() -> dict:
         section = data.get("asr") or {}
         if section.get("model"):
             cfg["model"] = section["model"]
-        for key in ["live_fallback_segment_sec", "live_fallback_min_rms"]:
+        for key in ["device", "threads", "live_fallback_segment_sec", "live_fallback_min_rms"]:
             if key in section:
                 cfg[key] = section[key]
         for name, profile in (section.get("models") or {}).items():
@@ -120,23 +115,20 @@ def _asr_profile(model: str) -> dict:
 
 
 # VAD（onnx）・ASR（gguf）の両モデルを置く単一ディレクトリ。
-# 既定はリポジトリ直下（コンテナでは /app）の data/models。1.4GB の GGUF は
-# イメージに焼かず ./data をマウントして供給する設計のため、小さな VAD onnx も
-# 同じ data/models に揃える（保存先の一貫性）。MODELS_DIR で一括変更でき、
-# 個別パスは SILERO_VAD_ONNX / PARAKEET_MODEL で上書きできる。
+# 既定はリポジトリ直下（コンテナでは /app）の data/models。GGUF はイメージに焼かず
+# ./data をマウントして供給する設計のため、小さな VAD onnx も同じ data/models に揃える。
+# MODELS_DIR で一括変更でき、個別パスは SILERO_VAD_ONNX / SPEECH_CPP_MODEL で上書きできる。
 _DEFAULT_MODELS_DIR = str(paths.models_dir())
 
 
-def _resolve_model_path(filename: str, env_var: str = "PARAKEET_MODEL") -> str:
+def _resolve_model_path(filename: str) -> str:
     """ASR モデル（gguf）のパスを ``filename`` から解決して返す。
 
-    ``env_var``（既定 PARAKEET_MODEL。qwen は QWEN_ASR_MODEL / QWEN_ASR_MMPROJ）があれば
-    それを優先（モデル名に依らず明示パスを使う）。無ければ data/models/<filename> を使うが、
-    ファイルが実在する時だけパスを返し、不在なら "" を返す。これにより未配置時は ASR を
-    graceful に無効化し、セグメント毎の "failed to load model" を出さない（従来の
-    parakeet_model 未設定時と同じ挙動を保つ）。
+    SPEECH_CPP_MODEL があればそれを優先（モデル名に依らず明示パスを使う）。無ければ
+    data/models/<filename> を使うが、ファイルが実在する時だけパスを返し、不在なら "" を返す。
+    これにより未配置時は ASR を graceful に無効化する。
     """
-    env = os.environ.get(env_var) if env_var else None
+    env = os.environ.get("SPEECH_CPP_MODEL")
     if env:
         return env
     if not filename:
@@ -145,40 +137,17 @@ def _resolve_model_path(filename: str, env_var: str = "PARAKEET_MODEL") -> str:
     return path if os.path.exists(path) else ""
 
 
-def _default_parakeet_bin() -> str:
-    """parakeet-cli の既定値を返す。
+def _default_speech_bin() -> str:
+    """speech.cpp の ``speech`` コマンドの既定値を返す。
 
-    PARAKEET_CPP_BIN があればそれを優先する。未指定時は PATH 上の
-    ``parakeet-cli`` に加えて、このリポジトリのヘルパが使う
-    ``.cache/parakeet.cpp`` のローカルビルド成果物も候補にする。
-    これにより macOS で Docker を使わず WebUI を直接起動した場合でも、
-    ``.cache/parakeet.cpp/build/examples/cli/parakeet-cli`` があれば ASR を有効化できる。
+    SPEECH_CPP_BIN、``scripts/install_speech_cli.sh`` の導入先
+    （``.cache/speech.cpp/bin/speech``）、PATH 上の ``speech`` の順に探す。
     """
-    env = os.environ.get("PARAKEET_CPP_BIN")
+    env = os.environ.get("SPEECH_CPP_BIN")
     if env:
         return env
-    local_bin = str(
-        paths.cache_dir() / "parakeet.cpp" / "build" / "examples" / "cli" / "parakeet-cli"
-    )
-    return local_bin if os.path.exists(local_bin) else "parakeet-cli"
-
-
-def _default_llama_bin() -> str:
-    """llama-mtmd-cli の既定値を返す。
-
-    LLAMA_MTMD_BIN があればそれを優先する。未指定時は PATH 上の
-    ``llama-mtmd-cli`` に加えて、このリポジトリのヘルパ
-    ``scripts/install_llama_cli.sh`` が使う ``.cache/llama.cpp`` の
-    ローカルビルド成果物も候補にする。これにより macOS で Docker を使わず
-    WebUI を直接起動した場合でも、
-    ``.cache/llama.cpp/build/bin/llama-mtmd-cli`` があれば
-    Qwen3-ASR 等の llama_mtmd バックエンドを有効化できる。
-    """
-    env = os.environ.get("LLAMA_MTMD_BIN")
-    if env:
-        return env
-    local_bin = str(paths.cache_dir() / "llama.cpp" / "build" / "bin" / "llama-mtmd-cli")
-    return local_bin if os.path.exists(local_bin) else "llama-mtmd-cli"
+    local_bin = str(paths.cache_dir() / "speech.cpp" / "bin" / "speech")
+    return local_bin if os.path.exists(local_bin) else "speech"
 
 
 @dataclass
@@ -217,25 +186,18 @@ class ASRConfig:
     # 使用モデル（config/asr.yaml の models キー）。これに応じて backend と各パラメータを
     # __post_init__ で派生する。ASRConfig(asr_model="qwen3-asr-1.7b") のようにコードからも切替できる。
     asr_model: str = field(default_factory=lambda: _ASR["model"])
-    # backend は None のとき asr_model のプロファイルから派生（既定 parakeet_cpp）。
+    # backend は None のとき asr_model のプロファイルから派生（既定 speech_cpp）。
     backend: str | None = None
 
-    # --- parakeet_cpp バックエンド（parakeet-cli） ---
-    parakeet_bin: str = field(default_factory=_default_parakeet_bin)
+    # --- speech_cpp バックエンド（speech.cpp の常駐ワーカー） ---
+    speech_bin: str = field(default_factory=_default_speech_bin)
+    speech_device: str = field(default_factory=lambda: str(_ASR["device"] or ""))  # speech devices の名前
+    speech_threads: int = field(default_factory=lambda: int(_ASR["threads"] or 0))  # 0 で自動
     # 以下 3 つは None のとき asr_model のプロファイルから派生する（None センチネル）。
-    # 明示指定（テストの parakeet_model="m.gguf"、language="" で --lang 省略 など）は尊重する。
-    parakeet_model: str | None = None
-    parakeet_decoder: str | None = None
-    parakeet_language: str | None = None
-
-    # --- llama_mtmd バックエンド（llama.cpp の llama-mtmd-cli・Qwen3-ASR 等） ---
-    llama_bin: str = field(default_factory=_default_llama_bin)
-    # 以下 4 つは None のとき asr_model のプロファイルから派生する（None センチネル）。
-    qwen_model: str | None = None    # 本体 GGUF パス
-    qwen_mmproj: str | None = None   # 音声エンコーダ（mmproj）GGUF パス
-    qwen_language: str | None = None  # Qwen 流儀の言語名（英語表記。空で auto）
-    qwen_prompt: str | None = None    # ASR 用プロンプト（既定空）
-    asr_timeout_sec: float = 120.0  # 1 セグメント推論のタイムアウト
+    speech_model: str | None = None  # GGUF パス
+    speech_language: str | None = None  # BCP-47 タグか auto。空なら渡さない（モデルの既定）
+    speech_options: dict | None = None  # モデル別の要求オプション（transcript_mode, prompt など）
+    asr_timeout_sec: float = 120.0  # 1 セグメント推論・モデル読み込みそれぞれの上限
 
     # --- VAD モデル ---
     vad_model_path: str = field(
@@ -246,31 +208,16 @@ class ASRConfig:
     )
 
     def __post_init__(self) -> None:
-        """未指定（None）の ASR 設定を asr_model のプロファイルから backend 別に補完する。"""
+        """未指定（None）の ASR 設定を asr_model のプロファイルから補完する。"""
         profile = _asr_profile(self.asr_model)
         if self.backend is None:
-            self.backend = profile.get("backend", "parakeet_cpp")
-
-        if self.backend == "parakeet_cpp":
-            if self.parakeet_model is None:
-                self.parakeet_model = _resolve_model_path(profile.get("filename", ""))
-            if self.parakeet_decoder is None:
-                self.parakeet_decoder = profile.get("decoder", "tdt")
-            if self.parakeet_language is None:
-                self.parakeet_language = profile.get("language", "ja")
-        elif self.backend == "llama_mtmd":
-            if self.qwen_model is None:
-                self.qwen_model = _resolve_model_path(
-                    profile.get("filename", ""), "QWEN_ASR_MODEL"
-                )
-            if self.qwen_mmproj is None:
-                self.qwen_mmproj = _resolve_model_path(
-                    profile.get("mmproj", ""), "QWEN_ASR_MMPROJ"
-                )
-            if self.qwen_language is None:
-                self.qwen_language = profile.get("language", "")
-            if self.qwen_prompt is None:
-                self.qwen_prompt = profile.get("prompt", "")
+            self.backend = profile.get("backend", "speech_cpp")
+        if self.speech_model is None:
+            self.speech_model = _resolve_model_path(profile.get("filename", ""))
+        if self.speech_language is None:
+            self.speech_language = profile.get("language") or ""
+        if self.speech_options is None:
+            self.speech_options = dict(profile.get("options") or {})
 
     # --- 派生値 ---
     @property

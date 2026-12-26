@@ -67,3 +67,42 @@ def test_poll_returns_empty_before_start():
     session = ThreadedASRSession(ASRConfig())
     assert session.poll() == []
     session.feed(_pcm(0, 16000))  # start 前 feed は no-op（例外を出さない）
+
+
+def test_stop_closes_backend_when_recognition_is_stuck(monkeypatch):
+    """認識が終わらなくても stop() は backend を閉じ、ASR プロセスとスレッドを残さない。"""
+    import concurrent.futures
+    import threading
+
+    import fm_radio_station.asr_core.runner as runner_mod
+    from fm_radio_station.asr_core.service import StreamingASRService
+
+    closed = threading.Event()
+
+    class StuckBackend(ASRBackend):
+        def transcribe(self, samples, sample_rate):
+            closed.wait(30)
+            return ""
+
+        def close(self):
+            closed.set()
+
+    monkeypatch.setattr(
+        runner_mod,
+        "StreamingASRService",
+        lambda cfg: StreamingASRService(cfg, vad=FakeVad(), backend=StuckBackend()),
+    )
+    # 10 秒の猶予を待たずに検証する
+    real_result = concurrent.futures.Future.result
+    monkeypatch.setattr(
+        concurrent.futures.Future,
+        "result",
+        lambda self, timeout=None: real_result(self, 0.3 if timeout == 10.0 else timeout),
+    )
+    session = ThreadedASRSession(ASRConfig(context_sec=0.0))
+    session.start()
+    thread = session._thread
+    session.feed(_pcm(8000, 16000))
+    session.stop()
+    assert closed.is_set()
+    assert thread is not None and not thread.is_alive()

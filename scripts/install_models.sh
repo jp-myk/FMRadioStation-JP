@@ -1,48 +1,69 @@
 #!/usr/bin/env bash
-# VAD(silero_vad.onnx) と ASR モデルを data/models/ に揃える。
+# VAD(silero_vad.onnx) と ASR モデル（speech.cpp 用 GGUF）を data/models/ に揃える。
 #
-#   - silero_vad.onnx : snakers4/silero-vad の v5 ONNX を直接ダウンロード。
-#   - parakeet-tdt-0.6b-ja.gguf : parakeet.cpp 形式の公開配布物が無いため、既定では
-#       scripts/convert_ja_gguf.sh で nvidia/parakeet-tdt_ctc-0.6b-ja から変換する
-#       （torch/NeMo を使う一度きりの処理）。自前変換物を URL でホストしている場合は
-#       PARAKEET_GGUF_URL を指定するとそこからダウンロードする。不要なら INSTALL_PARAKEET_JA=0。
-#   - nemotron-3.5-asr-streaming-0.6b.gguf : config/asr.yaml の既定モデル（多言語 RNNT
-#       ストリーミング）。プロンプト条件付き RNN-T の参照クラスが公開 NeMo に無く
-#       ローカル変換できないため、parakeet.cpp 形式の変換済み公開 GGUF
-#       （mudler/parakeet-cpp-gguf）をダウンロードする。既定で取得（不要なら INSTALL_NEMOTRON=0）。
-#   - Qwen3-ASR-1.7B-Q8_0.gguf / mmproj-Qwen3-ASR-1.7B-Q8_0.gguf :
-#       llama_mtmd backend 用。既定で取得する（不要なら INSTALL_QWEN_ASR=0）。
+#   data/models/silero_vad.onnx   snakers4/silero-vad の v5 ONNX
+#   data/models/speech.cpp/*.gguf speech.cpp の変換済み GGUF（Q8_0、Hugging Face の sakasegawa/*-GGUF）
+#     - haas-ja-v1.5                     日本語・句読点つき（config/asr.yaml の既定モデル、0.68GB）
+#     - parakeet-tdt-0.6b-ja             日本語（0.66GB）
+#     - nemotron-3.5-asr-streaming-0.6b  多言語（0.68GB）
+#     - qwen3-asr-1.7b                   多言語（2.18GB）
 #
-# いずれも既に存在すればスキップする（再取得したいときは対象ファイルを削除してから実行）。
+# GGUF をサブディレクトリに分けるのは、parakeet.cpp / llama.cpp 用の旧 GGUF と形式が異なり、
+# 同名のファイル（Qwen3-ASR-1.7B-Q8_0.gguf）もあるため。
+#
+# リビジョンと SHA-256 を固定して検証する。既に存在するファイルはスキップする
+# （再取得したいときは対象ファイルを削除してから実行）。中断したダウンロードは再開する。
 #
 # 環境変数で上書き可:
-#   MODELS_DIR         出力先（既定 <repo>/data/models。config の MODELS_DIR と共有）
-#   SILERO_VAD_URL     silero_vad.onnx の取得元 URL
-#   INSTALL_PARAKEET_JA parakeet-tdt-0.6b-ja を変換/取得するか（既定 1。0 でスキップ）
-#   PARAKEET_GGUF_URL  parakeet-ja gguf を変換せずダウンロードする場合の URL
-#   INSTALL_NEMOTRON   nemotron-3.5-asr-streaming-0.6b を取得するか（既定 1。0 でスキップ）
-#   NEMOTRON_GGUF_BASE nemotron gguf の取得元 base URL（既定 mudler/parakeet-cpp-gguf）
-#   NEMOTRON_GGUF_FILE 取得する gguf ファイル名（既定 f16。量子化版 *-q8_0.gguf 等に差替可）
-#   NEMOTRON_GGUF_URL  取得元 URL の完全上書き（指定時は BASE/FILE より優先）
-#   DTYPE / PARAKEET_REF  変換時の設定（convert_ja_gguf.sh に渡る）
-#   INSTALL_QWEN_ASR   Qwen3-ASR GGUF を取得するか（既定 1。0 でスキップ）
-#   QWEN_ASR_BASE      Qwen3-ASR GGUF の取得元 base URL
+#   MODELS_DIR          出力先（既定 <repo>/data/models。config の MODELS_DIR と共有）
+#   SILERO_VAD_URL      silero_vad.onnx の取得元 URL
+#   HF_BASE             GGUF の取得元（既定 https://huggingface.co/sakasegawa）
+#   INSTALL_HAAS / INSTALL_PARAKEET_JA / INSTALL_NEMOTRON / INSTALL_QWEN_ASR
+#                       各モデルを取得するか（既定 1。0 でスキップ）
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/data/models}"
+GGUF_DIR="${MODELS_DIR}/speech.cpp"
+HF_BASE="${HF_BASE:-https://huggingface.co/sakasegawa}"
 SILERO_VAD_URL="${SILERO_VAD_URL:-https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx}"
-PARAKEET_GGUF_URL="${PARAKEET_GGUF_URL:-}"
-NEMOTRON_GGUF_BASE="${NEMOTRON_GGUF_BASE:-https://huggingface.co/mudler/parakeet-cpp-gguf/resolve/main}"
-NEMOTRON_GGUF_FILE="${NEMOTRON_GGUF_FILE:-nemotron-3.5-asr-streaming-0.6b-f16.gguf}"
-NEMOTRON_GGUF_URL="${NEMOTRON_GGUF_URL:-${NEMOTRON_GGUF_BASE}/${NEMOTRON_GGUF_FILE}}"
-
 VAD_OUT="${MODELS_DIR}/silero_vad.onnx"
-GGUF_OUT="${MODELS_DIR}/parakeet-tdt-0.6b-ja.gguf"
-NEMOTRON_OUT="${MODELS_DIR}/nemotron-3.5-asr-streaming-0.6b.gguf"
 
 command -v curl >/dev/null 2>&1 || { echo "curl が必要です。" >&2; exit 1; }
-mkdir -p "${MODELS_DIR}"
+mkdir -p "${GGUF_DIR}"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+# install_gguf <有効フラグ> <表示名> <リポジトリ> <リビジョン> <ファイル名> <SHA-256>
+install_gguf() {
+  local enabled="$1" name="$2" repo="$3" rev="$4" file="$5" expected="$6"
+  local out="${GGUF_DIR}/${file}" actual
+  if [ "${enabled}" = "0" ]; then
+    echo "[install] skip ${name} (disabled)"
+    return
+  fi
+  if [ -f "${out}" ]; then
+    echo "[install] skip ${name} (already exists): ${out}"
+    return
+  fi
+  echo "[install] downloading ${name} → ${out}"
+  curl -fL --retry 3 -C - -o "${out}.part" "${HF_BASE}/${repo}/resolve/${rev}/${file}"
+  actual="$(sha256_of "${out}.part")"
+  if [ "${actual}" != "${expected}" ]; then
+    rm -f "${out}.part"
+    echo "[install] SHA-256 が一致しません: ${file}" >&2
+    echo "  expected ${expected}" >&2
+    echo "  actual   ${actual}" >&2
+    exit 1
+  fi
+  mv -f "${out}.part" "${out}"
+}
 
 # 1) VAD: silero_vad.onnx（v5）
 if [ -f "${VAD_OUT}" ]; then
@@ -53,52 +74,23 @@ else
   mv -f "${VAD_OUT}.part" "${VAD_OUT}"
 fi
 
-# 2) ASR: parakeet-tdt-0.6b-ja.gguf（parakeet.cpp 形式・日本語専用）
-if [ "${INSTALL_PARAKEET_JA:-1}" = "0" ]; then
-  echo "[install] skip parakeet-tdt-0.6b-ja (INSTALL_PARAKEET_JA=0)"
-elif [ -f "${GGUF_OUT}" ]; then
-  echo "[install] skip ASR (already exists): ${GGUF_OUT}"
-elif [ -n "${PARAKEET_GGUF_URL}" ]; then
-  echo "[install] downloading gguf from PARAKEET_GGUF_URL → ${GGUF_OUT}"
-  curl -fL --retry 3 -o "${GGUF_OUT}.part" "${PARAKEET_GGUF_URL}"
-  mv -f "${GGUF_OUT}.part" "${GGUF_OUT}"
-else
-  echo "[install] PARAKEET_GGUF_URL 未指定のため convert_ja_gguf.sh で変換します（torch/NeMo を使用）"
-  MODELS_DIR="${MODELS_DIR}" "${REPO_ROOT}/scripts/convert_ja_gguf.sh"
-fi
-
-# 3) ASR: nemotron-3.5-asr-streaming-0.6b.gguf（parakeet.cpp 形式・多言語 RNNT ストリーミング）
-#    config/asr.yaml の既定モデル。プロンプト条件付き RNN-T の参照クラスが公開 NeMo に
-#    無くローカル変換できないため、parakeet.cpp が変換・公開した GGUF を直接 DL する。
-if [ "${INSTALL_NEMOTRON:-1}" = "0" ]; then
-  echo "[install] skip nemotron-3.5-asr-streaming-0.6b (INSTALL_NEMOTRON=0)"
-elif [ -f "${NEMOTRON_OUT}" ]; then
-  echo "[install] skip ASR (already exists): ${NEMOTRON_OUT}"
-else
-  echo "[install] downloading gguf → ${NEMOTRON_OUT}"
-  echo "[install]   from ${NEMOTRON_GGUF_URL}"
-  curl -fL --retry 3 -o "${NEMOTRON_OUT}.part" "${NEMOTRON_GGUF_URL}"
-  mv -f "${NEMOTRON_OUT}.part" "${NEMOTRON_OUT}"
-fi
-
-# 4) Qwen3-ASR（llama_mtmd backend）: 本体 GGUF + mmproj（音声エンコーダ）GGUF
-#    ggml-org/Qwen3-ASR-1.7B-GGUF（gated 無し）の Q8_0 を直接ダウンロード。本体と mmproj の
-#    2 ファイルが必須。既定で取得し、不要な環境だけ INSTALL_QWEN_ASR=0 でスキップする。
-QWEN_ASR_BASE="${QWEN_ASR_BASE:-https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/main}"
-if [ "${INSTALL_QWEN_ASR:-1}" != "0" ]; then
-  for f in Qwen3-ASR-1.7B-Q8_0.gguf mmproj-Qwen3-ASR-1.7B-Q8_0.gguf; do
-    out="${MODELS_DIR}/${f}"
-    if [ -f "${out}" ]; then
-      echo "[install] skip Qwen3-ASR (already exists): ${out}"
-    else
-      echo "[install] downloading ${f} → ${out}"
-      curl -fL --retry 3 -o "${out}.part" "${QWEN_ASR_BASE}/${f}"
-      mv -f "${out}.part" "${out}"
-    fi
-  done
-else
-  echo "[install] skip Qwen3-ASR GGUF (INSTALL_QWEN_ASR=0)"
-fi
+# 2) ASR: speech.cpp の GGUF
+install_gguf "${INSTALL_HAAS:-1}" haas-ja-v1.5 \
+  Haas-ja-v1.5-GGUF ddee7137f2df76c246607664c136d2a29aba30a2 \
+  Haas-629M-ja-v1.5-Q8_0.gguf \
+  33e969d6609e7f511b2bdadbbe32630ce86ec68f179c9d8ee51639d07aea294b
+install_gguf "${INSTALL_PARAKEET_JA:-1}" parakeet-tdt-0.6b-ja \
+  parakeet-tdt_ctc-0.6b-ja-GGUF a9bbd064d7bfb57804f5a919bb0446292e600e0d \
+  parakeet-tdt_ctc-0.6B-ja-Q8_0.gguf \
+  6ff90c5240f0778dfb44816916eb3c8e634645e120170d6ae43c0f50a11d79d0
+install_gguf "${INSTALL_NEMOTRON:-1}" nemotron-3.5-asr-streaming-0.6b \
+  nemotron-3.5-asr-streaming-0.6b-GGUF 5f72d56237241c7618d141509aafc0aa7f041c73 \
+  nemotron-3.5-asr-streaming-0.6B-Q8_0.gguf \
+  31e92a211b3e7a2f13f050008472e756f15985fb2285adf6515b5d8b5c72a389
+install_gguf "${INSTALL_QWEN_ASR:-1}" qwen3-asr-1.7b \
+  Qwen3-ASR-1.7B-GGUF 0403ffb5f8dd48f1e8b8dfc21544a9f4ae98dee5 \
+  Qwen3-ASR-1.7B-Q8_0.gguf \
+  5f219b78a1d9c3b9e97da27708b36f8a0bc1bfc1650b541c0a6dbaf87c9a62d0
 
 echo "[install] done. models in ${MODELS_DIR}:"
-ls -la "${MODELS_DIR}"
+ls -la "${MODELS_DIR}" "${GGUF_DIR}"

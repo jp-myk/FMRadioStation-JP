@@ -2,11 +2,13 @@
 
 torch 非依存で軽量に動かすため、silero-vad の ONNX モデルを onnxruntime で実行する。
 silero-vad v5 の ONNX 入出力に合わせている:
-    inputs : input [1, frame], state [2, 1, 128], sr (int64 scalar)
+    inputs : input [1, context + frame], state [2, 1, 128], sr (int64 scalar)
     outputs: output [1, 1] (speech 確率), stateN [2, 1, 128]
 
-16kHz では 1 フレーム = 512 sample が標準。フレーム間で state を持ち越すため、
-``reset()`` でセグメント境界の状態をクリアできる。
+16kHz では 1 フレーム = 512 sample が標準。モデルは各フレームの前に直前 64 sample の文脈を
+付けた 576 sample を入力に取る（公式の ``OnnxWrapper`` と同じ）。文脈を省いてもエラーには
+ならず、確率が常にほぼ 0 になるので注意。フレーム間で state と文脈を持ち越すため、
+``reset()`` で別の音声へ移るときに状態をクリアできる。
 """
 import numpy as np
 
@@ -20,11 +22,12 @@ from fm_radio_station.asr_core.config import ASRConfig
 
 class SileroVad:
     def __init__(self, config: ASRConfig):
-        """Load the silero-vad ONNX model and initialise LSTM state."""
+        """Load the silero-vad ONNX model and initialise the LSTM state and audio context."""
         if ort is None:
             raise ImportError("onnxruntime が必要です（pip install onnxruntime）")
         self._sample_rate = config.sample_rate
         self._frame_samples = config.vad_frame_samples
+        self._context_samples = 64 if self._sample_rate == 16000 else 32  # 8kHz は 32
         opts = ort.SessionOptions()
         opts.inter_op_num_threads = 1
         opts.intra_op_num_threads = 1
@@ -42,8 +45,9 @@ class SileroVad:
         return self._frame_samples
 
     def reset(self) -> None:
-        """LSTM 状態を初期化する（セグメント境界などで呼ぶ）。"""
+        """LSTM 状態と直前フレームの文脈を初期化する（別の音声に移るときに呼ぶ）。"""
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros(self._context_samples, dtype=np.float32)
 
     def probability(self, frame: np.ndarray) -> float:
         """1 フレーム（int16 または float32）の speech 確率を返す。
@@ -58,10 +62,11 @@ class SileroVad:
             x = np.pad(x, (0, self._frame_samples - x.shape[0]))
         elif x.shape[0] > self._frame_samples:
             x = x[: self._frame_samples]
-        x = x.reshape(1, -1)
+        x = np.concatenate([self._context, x])
+        self._context = x[-self._context_samples:]
 
         out, self._state = self._session.run(
-            None, {"input": x, "state": self._state, "sr": self._sr}
+            None, {"input": x.reshape(1, -1), "state": self._state, "sr": self._sr}
         )
         return float(out[0][0])
 
