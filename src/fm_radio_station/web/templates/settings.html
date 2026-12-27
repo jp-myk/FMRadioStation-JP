@@ -1,0 +1,144 @@
+{% extends "layout.html" %}
+{% block title %}詳細設定 — FM Radio Station{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h4 class="mb-0"><i class="bi bi-gear me-2"></i>詳細設定</h4>
+</div>
+
+<section class="card mt-3 settings-card" aria-labelledby="subtitleSettingsTitle">
+  <div class="card-body">
+    <h5 class="card-title" id="subtitleSettingsTitle"><i class="bi bi-card-text me-2"></i>字幕設定</h5>
+    <form id="asrModelForm">
+      <fieldset id="asrModelFields" disabled>
+        <legend class="fs-6 mb-1">音声認識モデル</legend>
+        <p class="text-secondary small mb-3">
+          自動字幕と、録音の字幕生成に使います。メモリに載せるモデルは 1 つだけで、変更すると今のモデルを解放してから新しいモデルを読み込みます。再生中の音声は止まりません。
+        </p>
+        <div id="asrModelList"><div class="text-secondary small">読み込み中…</div></div>
+        <button type="submit" class="btn btn-primary mt-3" id="asrModelApply" disabled>変更</button>
+      </fieldset>
+      <div id="asrModelStatus" class="mt-3 small" role="status" aria-live="polite"></div>
+    </form>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+// body 末尾の script は Turbo の遷移ごとに再評価されるため、即時関数で閉じ込める。
+(function () {
+  const form = document.getElementById('asrModelForm');
+  const fields = document.getElementById('asrModelFields');
+  const list = document.getElementById('asrModelList');
+  const apply = document.getElementById('asrModelApply');
+  const status = document.getElementById('asrModelStatus');
+  let current = null;
+  let changedHere = false;  // この画面で変更を始めたか（完了を知らせるのはそのときだけ）
+
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  };
+  const selected = () => form.querySelector('input[name="asrModel"]:checked')?.value;
+  const labelOf = (data, id) => data.models.find((m) => m.id === id)?.label || id;
+
+  function show(kind, text) {
+    status.className = 'mt-3 small ' + ({ error: 'text-danger', ok: 'text-success' }[kind] || 'text-secondary');
+    status.replaceChildren();
+    if (kind === 'busy') status.append(el('span', 'spinner-border spinner-border-sm me-2'));
+    status.append(text);
+  }
+
+  function updateApply() {
+    const choice = selected();
+    apply.disabled = !choice || (choice === current.model && !current.error);
+  }
+
+  function render(data) {
+    const choice = data.state === 'switching' ? data.switching_to : (current && !changedHere && selected()) || data.model;
+    current = data;
+    list.replaceChildren(...data.models.map((model, i) => {
+      const row = el('div', 'form-check settings-model');
+      const input = el('input', 'form-check-input');
+      input.type = 'radio';
+      input.name = 'asrModel';
+      input.id = 'asrModel' + i;
+      input.value = model.id;
+      input.checked = model.id === choice;
+      input.disabled = !!model.unavailable_reason && model.id !== data.model;
+      const label = el('label', 'form-check-label');
+      label.htmlFor = input.id;
+      const name = el('span', 'fw-semibold', model.label);
+      label.append(name);
+      if (model.id === data.model) label.append(el('span', 'badge bg-success ms-2', '使用中'));
+      if (model.speakers) label.append(el('span', 'badge bg-info text-dark ms-2', '話者表示'));
+      label.append(el('span', 'd-block small text-secondary', model.description));
+      if (model.unavailable_reason) label.append(el('span', 'd-block small text-warning', model.unavailable_reason));
+      row.append(input, label);
+      return row;
+    }));
+
+    const switching = data.state === 'switching';
+    fields.disabled = switching || data.busy;
+    updateApply();
+    if (switching) {
+      show('busy', `${labelOf(data, data.switching_to)} に切り替えています…`);
+    } else if (data.error) {
+      show('error', `${data.error}（${labelOf(data, data.model)} を使用します）`);
+    } else if (changedHere) {
+      show('ok', `${labelOf(data, data.model)} に変更しました`);
+    } else if (data.busy) {
+      show('info', '録音の字幕を生成中のため、変更できません');
+    } else {
+      show('info', '');
+    }
+    if (!switching) changedHere = false;
+    return switching || data.busy;
+  }
+
+  async function refresh() {
+    if (!form.isConnected) return;  // 別のページへ移った
+    let again = true;
+    try {
+      const response = await fetch('/api/settings/asr');
+      const data = await response.json();
+      if (!response.ok) { list.replaceChildren(); show('error', data.error); return; }
+      again = render(data);
+    } catch {
+      show('error', '状態を取得できません。再接続しています…');
+    }
+    if (again) setTimeout(refresh, 1000);
+  }
+
+  form.addEventListener('change', updateApply);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const model = selected();
+    fields.disabled = true;
+    show('busy', '変更を送信しています…');
+    try {
+      const response = await fetch('/api/settings/asr', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        fields.disabled = false;
+        show('error', data.error || '変更できませんでした');
+        return;
+      }
+      changedHere = true;
+      refresh();
+    } catch {
+      fields.disabled = false;
+      show('error', '変更を送信できませんでした');
+    }
+  });
+  refresh();
+})();
+</script>
+{% endblock %}

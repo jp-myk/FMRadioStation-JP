@@ -24,7 +24,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Validate compose config
-        run: docker compose --profile cli --profile web config -q
+        run: docker compose --profile cli --profile vibevoice config -q
 
       # 同一 Dockerfile の多段ビルド（speech.cpp の C++ ビルドを含む）が
       # 通ることを検証する。service を 1 つ指定すれば profile に関わらずビルドされる。

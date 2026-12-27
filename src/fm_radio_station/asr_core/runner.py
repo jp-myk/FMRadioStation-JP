@@ -1,4 +1,4 @@
-"""ThreadedASRSession — StreamingASRService の同期ファサード。
+"""ThreadedASRSession — StreamingASRService / ContinuousASRService の同期ファサード。
 
 ``StreamingASRService`` は asyncio 前提だが、WebUI 側のストリーミング配信は
 プレーンスレッド（transcoder の feed）と同期 FastAPI ルートから駆動される。
@@ -16,18 +16,25 @@
 import asyncio
 import threading
 
+from fm_radio_station.asr_core.asr import ASRBackend
 from fm_radio_station.asr_core.config import ASRConfig
+from fm_radio_station.asr_core.continuous_service import ContinuousASRService
 from fm_radio_station.asr_core.results import ASRResult
 from fm_radio_station.asr_core.service import StreamingASRService
 
 
 class ThreadedASRSession:
-    def __init__(self, config: ASRConfig | None = None):
-        """Store configuration; the asyncio loop and service are created lazily in start()."""
+    def __init__(self, config: ASRConfig | None = None, *, backend: ASRBackend | None = None):
+        """Store configuration; the asyncio loop and service are created lazily in start().
+
+        ``backend`` を渡すとモデルの代わりにそれを使う（``ModelManager.lease`` など）。
+        ``stop`` で ``close`` を呼ぶ。
+        """
         self._config = config or ASRConfig()
+        self._backend = backend
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
-        self._service: StreamingASRService | None = None
+        self._service: StreamingASRService | ContinuousASRService | None = None
         self._started = False
 
     def start(self) -> None:
@@ -43,7 +50,11 @@ class ThreadedASRSession:
             target=self._run_loop, name="asr-loop", daemon=True
         )
         self._thread.start()
-        self._service = StreamingASRService(self._config)
+        shared = {} if self._backend is None else {"backend": self._backend}
+        if self._config.is_continuous:
+            self._service = ContinuousASRService(self._config, **shared)
+        else:
+            self._service = StreamingASRService(self._config, **shared)
         try:
             self._run_coro(self._service.start()).result()
         except Exception:

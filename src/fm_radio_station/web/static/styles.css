@@ -307,6 +307,24 @@ body {
   font-style: italic;
 }
 
+/* ---- Picture-in-Picture（字幕の小窓） ---------------------- */
+/* 小窓を出している間、字幕は小窓に任せて再生バーだけ残す。#transcriptPanel の d-none は
+   player.js が付け外しするので、別のクラスで隠す。 */
+.player-dock.pip-active .transcript-panel {
+  display: none;
+}
+
+/* 小窓の映像の元。display:none だと再生されないブラウザがあるため、見えない大きさで置く。 */
+.pip-video {
+  position: fixed;
+  bottom: 0;
+  right: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* ---- 録音ファイルのカード内字幕（再生アラインメント） ------ */
 .subtitle-body {
   max-height: 12rem;
@@ -458,4 +476,16 @@ body {
   .player-dock {
     left: 0;
   }
+}
+
+/* ---- 詳細設定 --------------------------------------------- */
+.settings-card {
+  max-width: 720px;
+}
+.settings-model {
+  padding-top: 0.6rem;
+  padding-bottom: 0.6rem;
+}
+.settings-model + .settings-model {
+  border-top: 1px solid var(--border);
 }

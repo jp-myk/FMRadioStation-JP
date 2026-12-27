@@ -16,3 +16,8 @@ __pycache__/
 
 # WebUI のランタイム状態（data/state.json を使う）
 state.json
+# 「詳細設定」で選んだ内容
+data/settings.json
+
+# このマシンだけの docker compose の設定（COMPOSE_PROFILES など）
+.env

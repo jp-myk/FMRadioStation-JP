@@ -53,6 +53,12 @@ def state_file() -> Path:
     return Path(env) if env else data_dir() / "state.json"
 
 
+def settings_file() -> Path:
+    """WebUI の詳細設定（既定 data/settings.json、env SETTINGS_FILE で上書き可）。"""
+    env = os.environ.get("SETTINGS_FILE")
+    return Path(env) if env else data_dir() / "settings.json"
+
+
 def web_dir() -> Path:
     """WebUI のテンプレート/静的アセット（パッケージ同梱）。"""
     return Path(__file__).resolve().parent / "web"

@@ -10,11 +10,13 @@ import io
 import fcntl
 import time
 import socket
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse, FileResponse
+from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
 import uvicorn
 from loguru import logger
 
@@ -29,16 +31,19 @@ from fm_radio_station.radio_core.radiko import RadikoClient
 from fm_radio_station.radio_core.utils import sanitize_filename, JST, convert_datetime
 from fm_radio_station.radio_core.transcoder import stream_fd_as_mp3, stream_growing_wav_as_mp3
 from fm_radio_station import paths
+from fm_radio_station.apps.streaming import CleanupStreamingResponse
+from fm_radio_station.settings import load_settings, save_setting
 
 try:
     from fm_radio_station.asr_core import (
-        ThreadedASRSession, ASRConfig,
+        ThreadedASRSession, ModelManager, SwitchRejected,
         transcribe_wav_to_vtt, asr_batch_available,
     )
     _ASR_AVAILABLE = True
 except Exception as e:  # numpy 等の依存が無い環境でも WebUI は動かす
     ThreadedASRSession = None
-    ASRConfig = None
+    ModelManager = None
+    SwitchRejected = RuntimeError
     transcribe_wav_to_vtt = None
     asr_batch_available = None
     _ASR_AVAILABLE = False
@@ -129,9 +134,11 @@ def update_global_state():
 
 # ------------------------------
 # ＜ストリーマー管理＞
-_active_streamers: dict = {}  # station_id → (StreamingReceiver, fifo_path)
+_active_streamers: dict = {}  # station_id → (recv_ref, fifo_path, client)
 _stream_lock = threading.Lock()
 _sdr_lock = threading.Lock()   # SDRハードウェア排他ロック（USB占有を保証）
+_SDR_RELEASE_TIMEOUT = 30.0    # 止まりかけの配信が SDR を手放すのを待つ秒数
+_SDR_BUSY_TIMEOUT = 3.0        # ほかの端末が使っているときに待つ秒数
 _recording_events: dict = {}   # output_file → threading.Event（録音中止シグナル）
 
 
@@ -140,49 +147,110 @@ _recording_events: dict = {}   # output_file → threading.Event（録音中止�
 _ASR_ENABLED = os.environ.get("ASR_ENABLED", "1") != "0"
 _asr_session = None              # ThreadedASRSession | None
 _asr_station = None              # 認識中の station_id
-_asr_transcript: list = []       # [{segment_id, text, t_start, t_end}]
+_asr_transcript: list = []       # [{segment_id, speaker, text, t_start, t_end}]
 _asr_lock = threading.Lock()
+_asr_wanted = None               # 字幕を出したい station_id（モデルの切り替え中も保持する）
+_asr_owner = None                # いまの字幕を始めた配信（古い配信の後始末で止めないため）
+_asr_changing = False            # モデルの切り替えのために字幕を止めている間 True
+_asr_samples = 0                 # 配信の先頭からの PCM サンプル数
+_asr_offset = 0.0                # いまのセッションが始まった時点の秒数
+_asr_control = threading.RLock()  # セッションの開始と停止を直列化する
+
+# ASR モデルはここだけが読み込み・解放する（ライブと録音で共有し、同時に載せるのは 1 つ）
+_asr_models = ModelManager(load_settings().get("asr_model")) if _ASR_AVAILABLE else None
 
 
-def _start_asr(station_id: str):
+def _start_asr(station_id: str, *, owner=None, resume: bool = False):
     """指定局のストリームに対して音声認識セッションを開始する。
 
     モデル/バイナリ未設置や依存欠如で起動に失敗しても例外を投げず、
-    配信はそのまま継続する（字幕が出ないだけ）。
+    配信はそのまま継続する（字幕が出ないだけ）。``resume`` は、同じ配信の途中で
+    セッションだけを作り直すとき（モデルの切り替え）に使い、それまでの字幕を残す。
+    ``owner`` は配信を表す値で、``_stop_asr(owner)`` と対にする。
     """
+    global _asr_owner, _asr_station, _asr_session, _asr_wanted, _asr_samples, _asr_offset
     if not (_ASR_ENABLED and _ASR_AVAILABLE):
         return
-    _stop_asr()
-    with _asr_lock:
-        _asr_transcript.clear()
-        global _asr_station
-        _asr_station = station_id
-    try:
-        session = ThreadedASRSession(ASRConfig())
-        session.start()
-    except Exception as e:
-        logger.error(f"[asr] start failed ({station_id}): {e}")
-        return
-    global _asr_session
-    with _asr_lock:
-        _asr_session = session
-
-
-def _stop_asr():
-    """音声認識セッションを停止する（transcript は表示継続のため消さない）。"""
-    global _asr_session
-    with _asr_lock:
-        session = _asr_session
-        _asr_session = None
-    if session is not None:
+    with _asr_control:
+        _stop_asr()
+        with _asr_lock:
+            if not resume:
+                _asr_transcript.clear()
+                _asr_samples = 0
+            _asr_station = station_id
+            _asr_wanted = station_id
+            _asr_owner = owner
+            _asr_offset = _asr_samples / 16000
+        if _asr_models.switching:
+            return  # 読み込みが終わると _resume_asr が始める
+        reason = _asr_models.unavailable_reason()
+        if reason:
+            logger.warning(f"[asr] {_asr_models.model} を使えないため、字幕なしで配信します: {reason}")
+            return
+        lease = _asr_models.lease()
         try:
-            session.stop()
-        except Exception:
-            pass
+            session = ThreadedASRSession(lease.config, backend=lease)
+            session.start()
+        except Exception as e:
+            lease.close()
+            logger.error(f"[asr] start failed ({station_id}): {e}")
+            return
+        with _asr_lock:
+            _asr_session = session
+
+
+def _stop_asr(owner=None):
+    """音声認識セッションを停止する（transcript は表示継続のため消さない）。
+
+    ``owner`` を渡すと、その配信が始めた字幕のときだけ止める。
+    """
+    global _asr_wanted
+    with _asr_control:
+        if owner is not None and owner is not _asr_owner:
+            return
+        _asr_wanted = None
+        _pause_asr()
+
+
+def _suspend_asr():
+    """モデルの切り替えの前に、配信を続けたまま字幕だけを止める。"""
+    global _asr_changing
+    _asr_changing = True
+    _pause_asr()
+
+
+def _resume_asr(switched: bool):
+    """モデルの切り替えが終わったときに、選択を保存し、再生中なら字幕を再開する。"""
+    if switched:
+        try:
+            save_setting("asr_model", _asr_models.model)
+        except OSError as e:
+            logger.error(f"[asr] 選択したモデルを保存できません: {e}")
+    global _asr_changing
+    with _asr_control:
+        if _asr_wanted is not None:
+            _start_asr(_asr_wanted, owner=_asr_owner, resume=True)
+        _asr_changing = False
+
+
+def _pause_asr():
+    """音声認識セッションだけを止める（_asr_wanted は残す）。"""
+    global _asr_session
+    with _asr_control:
+        with _asr_lock:
+            session = _asr_session
+            _asr_session = None
+        if session is not None:
+            try:
+                session.stop()
+            except Exception:
+                pass
 
 
 def _on_pcm(chunk: bytes):
     """transcoder の PCM tap。ASR に給餌し、得られた結果を transcript へ追記する。"""
+    global _asr_samples
+    _asr_samples += len(chunk) // 2
     session = _asr_session
     if session is None:
         return
@@ -192,21 +260,26 @@ def _on_pcm(chunk: bytes):
         with _asr_lock:
             for r in results:
                 _asr_transcript.append({
-                    "segment_id": r.segment_id,
+                    "segment_id": len(_asr_transcript),
+                    "speaker": r.speaker,
                     "text": r.text,
-                    "t_start": round(r.t_start, 2),
-                    "t_end": round(r.t_end, 2),
+                    "t_start": round(_asr_offset + r.t_start, 2),
+                    "t_end": round(_asr_offset + r.t_end, 2),
                 })
 
 
 # ------------------------------
 # ＜録音ファイルの字幕生成（WebVTT・非同期バッチ）＞
-# 録音済み WAV を speech.cpp でファイル全体一括認識し、<base>.vtt（WebVTT）を生成する。
+# 録音済み WAV をファイル全体一括認識し、<base>.vtt（WebVTT）を生成する。
 # CPU 重いので単一ワーカーで直列化し、ファイルごとに状態を持つ。
-_ASR_BATCH_AVAILABLE = bool(_ASR_AVAILABLE and asr_batch_available and asr_batch_available())
 _transcribe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-vtt")
 _transcribe_status: dict = {}   # wav basename → "running" | "done" | "error"
 _transcribe_lock = threading.Lock()
+
+
+def _batch_available() -> bool:
+    """選択中のモデルで録音の字幕を生成できるか。"""
+    return _ASR_AVAILABLE and asr_batch_available(_asr_models.config)
 
 
 def _vtt_path_for(wav_basename: str) -> str:
@@ -236,8 +309,10 @@ def _run_transcribe_job(wav_basename: str):
     base = os.path.basename(wav_basename)
     wav_path = os.path.join(RECORDINGS_DIR, base)
     vtt_path = _vtt_path_for(base)
+    lease = None
     try:
-        transcribe_wav_to_vtt(wav_path, vtt_path, ASRConfig())
+        lease = _asr_models.lease()
+        transcribe_wav_to_vtt(wav_path, vtt_path, lease.config, lease)
         with _transcribe_lock:
             _transcribe_status[base] = "done"
         logger.info(f"[asr] 字幕生成完了: {base}")
@@ -245,6 +320,10 @@ def _run_transcribe_job(wav_basename: str):
         with _transcribe_lock:
             _transcribe_status[base] = "error"
         logger.error(f"[asr] 字幕生成失敗 ({base}): {e}")
+    finally:
+        if lease is not None:
+            lease.close()
+        _asr_models.end_job()
 
 
 # ------------------------------
@@ -275,6 +354,41 @@ def _needs_mp3(request: Request) -> bool:
     return "safari" in ua and "chrome" not in ua and "chromium" not in ua and "firefox" not in ua
 
 
+def _stop_receiver(receiver, fifo_path: str):
+    """受信機を止める。FIFO が詰まっていても止まるよう、残りを読み捨てながら待つ。
+
+    クライアントが受け取らなくなると FIFO がいっぱいになり、GNU Radio は書き込みで
+    止まったまま ``wait()`` から戻らない（= チューナーを手放せない）。
+    """
+    stopped = threading.Event()
+
+    def drain():
+        """停止が終わるまで FIFO を空にし続ける。"""
+        try:
+            fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            return
+        try:
+            while not stopped.is_set():
+                try:
+                    if os.read(fd, 65536):
+                        continue
+                except BlockingIOError:
+                    pass
+                stopped.wait(0.01)
+        finally:
+            os.close(fd)
+
+    threading.Thread(target=drain, daemon=True).start()
+    try:
+        receiver.stop()
+        receiver.wait()
+    except Exception as e:
+        logger.warning(f"受信機の停止に失敗: {e}")
+    finally:
+        stopped.set()
+
+
 def _teardown_stream(station_id: str, recv_ref: list, fifo_path: str):
     """ストリーム固有リソースを解放する（identity ベースの単一クレーム）。
 
@@ -286,18 +400,14 @@ def _teardown_stream(station_id: str, recv_ref: list, fifo_path: str):
     """
     with _stream_lock:
         entry = _active_streamers.get(station_id)
-        # entry は (recv_ref, fifo_path) のタプル。recv_ref の identity が一致する
+        # entry は (recv_ref, fifo_path, client) のタプル。recv_ref の identity が一致する
         # ときのみ取り除く（同一局の新しいストリームを古い後始末で壊さない）。
         if entry is not None and entry[0] is recv_ref:
             _active_streamers.pop(station_id, None)
         r = recv_ref[0]
         recv_ref[0] = None  # クレーム
     if r is not None:
-        try:
-            r.stop()
-            r.wait()
-        except Exception:
-            pass
+        _stop_receiver(r, fifo_path)
         del r
         gc.collect()  # 参照カウント → 0、USB 解放
         try:
@@ -311,9 +421,27 @@ def _teardown_stream(station_id: str, recv_ref: list, fifo_path: str):
 
 
 def _cleanup_stream(station_id: str, recv_ref: list, fifo_path: str):
-    """ストリーム終了時の共通リソース解放（generate() の finally から呼ばれる）。"""
-    _stop_asr()
+    """ストリーム終了時の共通リソース解放（切断時と generate() の finally から呼ばれる）。"""
+    # チューナーを先に手放す。字幕の停止は、認識中だと時間がかかる。
     _teardown_stream(station_id, recv_ref, fifo_path)
+    _stop_asr(recv_ref)
+
+
+def _claim_sdr(client: str) -> bool:
+    """SDR を排他取得する。同じ画面からの古い配信が残っていれば、止めて引き継ぐ。
+
+    iPhone は再生の開始時や回線の切り替わりで、前の接続が閉じるのを待たずにつなぎ直す。
+    """
+    with _stream_lock:
+        streamers = list(_active_streamers.items())
+    others = 0
+    for sid, (recv_ref, fifo_path, holder) in streamers:
+        if client and holder == client:
+            _cleanup_stream(sid, recv_ref, fifo_path)
+        else:
+            others += 1
+    del streamers
+    return _sdr_lock.acquire(timeout=_SDR_BUSY_TIMEOUT if others else _SDR_RELEASE_TIMEOUT)
 
 
 # ------------------------------
@@ -329,7 +457,7 @@ def record_radio(station_id, output_file, duration, title, start_time, program_d
     with _stream_lock:
         streamers = list(_active_streamers.items())
     _stop_asr()
-    for sid, (recv_ref, fifo_path) in streamers:
+    for sid, (recv_ref, fifo_path, _) in streamers:
         _teardown_stream(sid, recv_ref, fifo_path)
     del streamers
 
@@ -496,7 +624,7 @@ def recorded(request: Request):
         "files": files,
         "completed": COMPLETED_RECORDINGS,
         "vtt_map": vtt_map,
-        "asr_batch_available": _ASR_BATCH_AVAILABLE,
+        "asr_batch_available": _batch_available(),
     })
 
 
@@ -815,9 +943,9 @@ def api_transcribe_start(filename: str):
     wav_path = os.path.join(RECORDINGS_DIR, base)
     if not base.endswith(".wav") or not os.path.exists(wav_path):
         return JSONResponse(content={"error": "ファイルが見つかりません"}, status_code=404)
-    if not _ASR_BATCH_AVAILABLE:
+    if not _batch_available():
         return JSONResponse(
-            content={"error": "字幕生成は利用できません（speech.cpp のバイナリ / モデル未設定）"},
+            content={"error": "字幕生成は利用できません（「詳細設定」で音声認識モデルを確認してください）"},
             status_code=503,
         )
     if _has_vtt(base):
@@ -825,6 +953,10 @@ def api_transcribe_start(filename: str):
     with _transcribe_lock:
         if _transcribe_status.get(base) == "running":
             return {"status": "running"}
+        try:
+            _asr_models.begin_job()  # 終わるまでモデルを変えさせない
+        except SwitchRejected as e:
+            return JSONResponse(content={"error": str(e)}, status_code=409)
         _transcribe_status[base] = "running"
     _transcribe_executor.submit(_run_transcribe_job, base)
     return {"status": "running"}
@@ -838,7 +970,7 @@ def api_transcribe_status(filename: str):
         "filename": base,
         "status": _transcribe_state(base),
         "has_vtt": _has_vtt(base),
-        "available": _ASR_BATCH_AVAILABLE,
+        "available": _batch_available(),
     }
 
 
@@ -900,12 +1032,44 @@ def api_transcript(station_id: str, since: int = 0):
         segments = _asr_transcript[since:]
         return {
             "station_id": station_id,
-            "available": _asr_session is not None,
+            "available": _asr_session is not None or _asr_changing,
             "enabled": _ASR_ENABLED,
             "active": True,
             "segments": segments,
             "cursor": len(_asr_transcript),
         }
+
+
+@app.get("/settings")
+def settings_page(request: Request):
+    """Render the settings page."""
+    return templates.TemplateResponse(request, "settings.html", {})
+
+
+@app.get("/api/settings/asr")
+def api_asr_settings():
+    """音声認識モデルの選択状態と、選べるモデルの一覧を返す。"""
+    if not _ASR_AVAILABLE:
+        return JSONResponse(content={"error": "音声認識は利用できません"}, status_code=503)
+    return _asr_models.status()
+
+
+class AsrSettings(BaseModel):
+    """``PUT /api/settings/asr`` の本文。"""
+
+    model: str
+
+
+@app.put("/api/settings/asr")
+def api_asr_settings_set(body: AsrSettings):
+    """音声認識モデルを切り替える。いまのモデルを解放してから、裏で新しいモデルを読み込む。"""
+    if not _ASR_AVAILABLE:
+        return JSONResponse(content={"error": "音声認識は利用できません"}, status_code=503)
+    try:
+        _asr_models.switch(body.model, before=_suspend_asr, after=_resume_asr)
+    except SwitchRejected as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400 if e.unknown else 409)
+    return JSONResponse(content=_asr_models.status(), status_code=202)
 
 
 @app.get("/api/asr")
@@ -932,10 +1096,11 @@ async def api_asr_set(request: Request):
     elif _ASR_AVAILABLE:
         # 現用局を優先（単一 SDR なので _active_streamers の先頭）。無ければ要求の station_id。
         with _stream_lock:
-            active = next(iter(_active_streamers), None)
+            active, entry = next(iter(_active_streamers.items()), (None, (None,)))
         target = active or body.get("station_id")
         if target:
-            _start_asr(target)
+            # 録音からの再生は _active_streamers に載らないので、直前の配信の字幕とみなす
+            _start_asr(target, owner=entry[0] or _asr_owner)
     return {"enabled": _ASR_ENABLED, "available": _ASR_AVAILABLE}
 
 
@@ -950,7 +1115,7 @@ def api_stop_stream():
     with _stream_lock:
         streamers = list(_active_streamers.items())
     _stop_asr()
-    for sid, (recv_ref, fifo_path) in streamers:
+    for sid, (recv_ref, fifo_path, _) in streamers:
         _teardown_stream(sid, recv_ref, fifo_path)
     del streamers
     # 受信機停止（r.stop()/r.wait() は時間がかかる）は、本ハンドラと接続クローズ
@@ -972,8 +1137,14 @@ def stream_from_recording(
 ):
     """録音中のWAVファイルを先頭から読んでタイムシフトストリーミング配信する。"""
     WAV_HEADER_SIZE = 44
+    owner = object()
     if enable_asr:
-        _start_asr(station_id)
+        _start_asr(station_id, owner=owner)
+
+    def close():
+        """この配信が始めた字幕を止める。"""
+        if enable_asr:
+            _stop_asr(owner)
 
     if use_mp3:
         def generate():
@@ -1028,11 +1199,11 @@ def stream_from_recording(
                         ffmpeg_proc.wait(timeout=2)
                     except Exception:
                         pass
-                if enable_asr:
-                    _stop_asr()
+                close()
 
-        return StreamingResponse(
+        return CleanupStreamingResponse(
             generate(),
+            close,
             media_type="audio/mpeg",
             headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
         )
@@ -1048,19 +1219,22 @@ def stream_from_recording(
                 on_pcm=_on_pcm if enable_asr else None,
             )
         finally:
-            if enable_asr:
-                _stop_asr()
+            close()
 
-    return StreamingResponse(
+    return CleanupStreamingResponse(
         generate(),
+        close,
         media_type="audio/mpeg",
         headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
     )
 
 
 @app.get("/stream/{station_id}")
-def stream_audio(station_id: str, request: Request, asr: int = 1):
-    """Start an SDR live stream for *station_id*, or timeshift if a recording is in progress."""
+def stream_audio(station_id: str, request: Request, asr: int = 1, client: str = ""):
+    """Start an SDR live stream for *station_id*, or timeshift if a recording is in progress.
+
+    ``client`` は再生画面ごとの ID。同じ ID からの再接続は、前の配信を引き継ぐ。
+    """
     station = get_station(station_id)
     if station is None:
         return JSONResponse(content={"error": "局が見つかりません"}, status_code=404)
@@ -1076,14 +1250,13 @@ def stream_audio(station_id: str, request: Request, asr: int = 1):
     if IN_PROGRESS_RECORDINGS:
         return JSONResponse(content={"error": "他の局を録音中のため配信できません"}, status_code=409)
 
-    # 前のストリームが完全停止するまで最大3秒待機してSDRデバイスを排他取得
-    if not _sdr_lock.acquire(blocking=True, timeout=3.0):
+    # 前のストリームが完全停止するまで待機してSDRデバイスを排他取得
+    if not _claim_sdr(client):
         return JSONResponse(content={"error": "SDRデバイスは使用中です。しばらく待ってから再試行してください"}, status_code=409)
 
     try:
-        fifo_path = f"/tmp/radio_stream_{station_id}.pcm"
-        if os.path.exists(fifo_path):
-            os.unlink(fifo_path)
+        # 配信ごとに別の名前にする（古い配信の後始末が、新しい配信の FIFO を消さないように）
+        fifo_path = f"/tmp/radio_stream_{station_id}_{uuid.uuid4().hex}.pcm"
         os.mkfifo(fifo_path)
 
         rfd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
@@ -1106,15 +1279,19 @@ def stream_audio(station_id: str, request: Request, asr: int = 1):
             return JSONResponse(content={"error": f"SDR初期化エラー: {e}"}, status_code=500)
 
         with _stream_lock:
-            _active_streamers[station_id] = (recv_ref, fifo_path)
+            _active_streamers[station_id] = (recv_ref, fifo_path, client)
 
         recv_ref[0].start()
         if enable_asr:
-            _start_asr(station_id)
+            _start_asr(station_id, owner=recv_ref)
 
     except Exception:
         _sdr_lock.release()
         raise
+
+    def close():
+        """受信機と字幕を止める。"""
+        _cleanup_stream(station_id, recv_ref, fifo_path)
 
     if use_mp3:
         def generate():
@@ -1167,10 +1344,11 @@ def stream_audio(station_id: str, request: Request, asr: int = 1):
                         ffmpeg_proc.wait(timeout=2)
                     except Exception:
                         pass
-                _cleanup_stream(station_id, recv_ref, fifo_path)
+                close()
 
-        return StreamingResponse(
+        return CleanupStreamingResponse(
             generate(),
+            close,
             media_type="audio/mpeg",
             headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
         )
@@ -1180,10 +1358,11 @@ def stream_audio(station_id: str, request: Request, asr: int = 1):
         try:
             yield from stream_fd_as_mp3(rfd, on_pcm=_on_pcm if enable_asr else None)
         finally:
-            _cleanup_stream(station_id, recv_ref, fifo_path)
+            close()
 
-    return StreamingResponse(
+    return CleanupStreamingResponse(
         generate(),
+        close,
         media_type="audio/mpeg",
         headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
     )

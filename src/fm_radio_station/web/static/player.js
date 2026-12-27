@@ -10,6 +10,25 @@
   let _streamRequestId = 0;    // 各 playStream 呼び出しに一意なID
   let _activeStationId = null; // 現在アクティブなステーション（接続中含む）
   let _lastStation = null;     // 最後に再生したステーション情報（再起動用）
+  // スマホは回線やバッファの都合で音が出るまで時間がかかる。つながらない・途中で切れた
+  // ときは、この時間まで自動でつなぎ直し、それでもだめなら諦める。
+  const CONNECT_TIMEOUT_MS = 10 * 60 * 1000;
+  const RETRY_MAX_MS = 10 * 1000;
+  // 再生の途中で音がこの時間まったく進まず、データも届かなければ、つなぎ直す。
+  // 回線が黙って切れたときは、ブラウザがなかなかエラーを知らせないため。
+  const NO_DATA_MS = 60 * 1000;
+  // サーバーがこの画面からの再接続を見分け、前の配信を引き継ぐための ID
+  // （crypto.randomUUID は http の LAN では使えない）。タブを再読み込みしても変えない。
+  const _clientId = (() => {
+    const fresh = Date.now().toString(36) + Math.random().toString(36).slice(2);
+    try {
+      const saved = sessionStorage.getItem('streamClientId') || fresh;
+      sessionStorage.setItem('streamClientId', saved);
+      return saved;
+    } catch (_) { return fresh; }
+  })();
+  let _retryTimer = null;
+  let _dataWatch = null;
   let _transcriptTimer = null; // 字幕ポーリングの interval
   let _transcriptStation = null;
   let _asrCursor = 0;          // 取得済みセグメント数
@@ -107,12 +126,15 @@
             return;
           }
           unavailableShown = false;
+          // 再接続でサーバー側の字幕が最初からになったら、読み取り位置も戻す
+          if (data.cursor < _asrCursor) { _asrCursor = 0; return; }
           if (data.segments && data.segments.length) {
             if (!hasText) { body.innerHTML = ''; hasText = true; }
             for (const s of data.segments) {
               const line = document.createElement('div');
               line.className = 'transcript-line';
-              line.textContent = s.text;
+              // 話者を推定するモデルのときだけ付く（asr_core の format_speaker_text と同じ形式）
+              line.textContent = s.speaker != null ? `話者${s.speaker}：${s.text}` : s.text;
               body.appendChild(line);
             }
             _asrCursor = data.cursor;
@@ -128,6 +150,21 @@
   function stopTranscript() {
     if (_transcriptTimer) { clearInterval(_transcriptTimer); _transcriptTimer = null; }
     _transcriptStation = null;
+  }
+
+  function clearStreamTimers() {
+    if (window._streamTimeout) { clearTimeout(window._streamTimeout); window._streamTimeout = null; }
+    if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
+    if (_dataWatch) { clearInterval(_dataWatch); _dataWatch = null; }
+  }
+
+  function clearAudioHandlers(audio) {
+    audio.onerror = null;
+    audio.oncanplay = null;
+    audio.onplaying = null;
+    audio.onwaiting = null;
+    audio.onstalled = null;
+    audio.onended = null;
   }
 
   function playStreamFromCard(cardEl, btnEl) {
@@ -149,12 +186,9 @@
     const badge = byId('nowPlayingBadge');
 
     if (!audio.paused) { audio.pause(); }
-    if (window._streamTimeout) { clearTimeout(window._streamTimeout); window._streamTimeout = null; }
-    audio.onerror = null;
-    audio.oncanplay = null;
-    audio.onplaying = null;
-    audio.onwaiting = null;
-    audio.onstalled = null;
+    clearStreamTimers();
+    clearAudioHandlers(audio);
+    let retries = 0;
     audio.removeAttribute('src');
     audio.load();
 
@@ -172,8 +206,11 @@
 
     function showError(message) {
       if (myRequestId !== _streamRequestId) return;
-      clearTimeout(window._streamTimeout);
-      window._streamTimeout = null;
+      clearStreamTimers();
+      clearAudioHandlers(audio);
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();  // 接続を閉じ、サーバーにチューナーを解放させる
       spinner.classList.add('d-none');
       statusText.textContent = '';
       bar.classList.remove('bar-connecting');
@@ -191,7 +228,8 @@
 
     function onConnected() {
       if (myRequestId !== _streamRequestId) return;
-      if (window._streamTimeout) { clearTimeout(window._streamTimeout); window._streamTimeout = null; }
+      clearStreamTimers();
+      if (!isRecording) watchData();
       spinner.classList.add('d-none');
       statusText.textContent = '';
       bar.classList.remove('bar-connecting');
@@ -216,31 +254,57 @@
     bar.classList.remove('d-none');
     bar.classList.add('bar-connecting');
 
+    // CONNECT_TIMEOUT_MS の間に一度も音が出なければ諦める。つながると解除される。
+    function armTimeout() {
+      if (window._streamTimeout) return;
+      window._streamTimeout = setTimeout(() => {
+        if (myRequestId !== _streamRequestId) return;
+        showError('接続タイムアウト（ストリーミングが開始されませんでした）');
+      }, CONNECT_TIMEOUT_MS);
+    }
+
+    // 再生位置か受信済みの末尾が進んでいるかを見る。遅くても届いている間は待ち続ける。
+    // （Chrome は長さの決まらない配信で buffered を更新しないので、再生位置も要る）
+    function watchData() {
+      let last = '';
+      let since = Date.now();
+      _dataWatch = setInterval(() => {
+        if (myRequestId !== _streamRequestId) return;
+        const ranges = audio.buffered;
+        const now = audio.currentTime + '/' + (ranges.length ? ranges.end(ranges.length - 1) : 0);
+        if (now !== last || audio.paused) { last = now; since = Date.now(); return; }
+        if (Date.now() - since >= NO_DATA_MS) reconnect();
+      }, 1000);
+    }
+
+    // 切れたり断られたりしたら、間隔を空けてつなぎ直す。
+    function reconnect() {
+      if (myRequestId !== _streamRequestId || _retryTimer) return;
+      clearAudioHandlers(audio);
+      if (_dataWatch) { clearInterval(_dataWatch); _dataWatch = null; }
+      armTimeout();
+      spinner.classList.remove('d-none');
+      bar.classList.add('bar-connecting');
+      statusText.textContent = '再接続しています...';
+      _retryTimer = setTimeout(() => {
+        _retryTimer = null;
+        startFetch();
+      }, Math.min(1000 * 2 ** retries++, RETRY_MAX_MS));
+    }
+
     const startFetch = () => {
       if (myRequestId !== _streamRequestId) return;
+      armTimeout();
       fetch('/api/stream-status/' + stationId)
         .then((r) => r.json())
         .then((status) => {
           if (myRequestId !== _streamRequestId) return;
           if (!status.available) { showError(status.reason); return; }
-          statusText.textContent = '接続中...';
-          window._streamTimeout = setTimeout(() => {
-            if (myRequestId !== _streamRequestId) return;
-            audio.pause();
-            audio.removeAttribute('src');
-            showError('接続タイムアウト（ストリーミングが開始されませんでした）');
-          }, 60000);
+          statusText.textContent = retries ? '再接続しています...' : '接続中...';
 
-          audio.onerror = function () {
-            if (myRequestId !== _streamRequestId) return;
-            const code = audio.error ? audio.error.code : -1;
-            const msgs = {
-              [MediaError.MEDIA_ERR_NETWORK]: 'ネットワークエラー（SDR 未接続の可能性）',
-              [MediaError.MEDIA_ERR_DECODE]: '音声デコードエラー',
-              [MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED]: '音声形式未対応',
-            };
-            showError(msgs[code] || 'ストリーミングエラー (code=' + code + ')');
-          };
+          audio.onerror = reconnect;
+          // 生放送に終わりはないので、終わったなら途中で切れている。録音からの再生は終わりがある。
+          audio.onended = isRecording ? null : reconnect;
           audio.onwaiting = function () {
             if (myRequestId !== _streamRequestId) return;
             spinner.classList.remove('d-none');
@@ -252,22 +316,21 @@
             statusText.textContent = '接続が遅延しています...';
           };
           audio.oncanplay = function () { onConnected(); };
-          audio.onplaying = function () { onConnected(); };
+          audio.onplaying = function () { retries = 0; onConnected(); };
 
-          audio.src = '/stream/' + stationId + '?asr=' + (_asrEnabled ? '1' : '0');
+          audio.src = '/stream/' + stationId + '?asr=' + (_asrEnabled ? '1' : '0') + '&client=' + _clientId;
           const playPromise = audio.play();
           if (playPromise !== undefined) {
             playPromise.catch((err) => {
               if (err.name === 'AbortError') return;
               if (myRequestId !== _streamRequestId) return;
-              showError('再生エラー: ' + err.message);
+              // ブラウザが再生を許可しないときは、つなぎ直しても変わらない
+              if (err.name === 'NotAllowedError') showError('再生エラー: ' + err.message);
+              else reconnect();
             });
           }
         })
-        .catch((err) => {
-          if (myRequestId !== _streamRequestId) return;
-          showError(err.message);
-        });
+        .catch(reconnect);
     };
 
     if (wasActive) {
@@ -282,12 +345,8 @@
     _activeStationId = null;
     _lastStation = null;
     const audio = byId('streamAudio');
-    if (window._streamTimeout) { clearTimeout(window._streamTimeout); window._streamTimeout = null; }
-    audio.onerror = null;
-    audio.oncanplay = null;
-    audio.onplaying = null;
-    audio.onwaiting = null;
-    audio.onstalled = null;
+    clearStreamTimers();
+    clearAudioHandlers(audio);
     audio.pause();
     audio.src = '';
     const bar = byId('nowPlayingBar');
@@ -340,6 +399,24 @@
   document.addEventListener('turbo:load', init);
   if (document.readyState !== 'loading') init();
   else document.addEventListener('DOMContentLoaded', init);
+
+  // ページを離れてもブラウザは「戻る」に備えて接続を保つことがあり、チューナーが
+  // 使用中のままになる。離れるときに切り、戻ってきたらつなぎ直す。
+  window.addEventListener('pagehide', () => {
+    if (!_activeStationId) return;
+    ++_streamRequestId;
+    const audio = byId('streamAudio');
+    clearStreamTimers();
+    clearAudioHandlers(audio);
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  });
+  window.addEventListener('pageshow', (e) => {
+    if (!e.persisted || !_activeStationId || !_lastStation) return;
+    const { id, name, title, isRecording } = _lastStation;
+    playStream(id, name, title, isRecording, null);
+  });
 
   // dock の高さ変化（再生開始/停止・字幕表示・ウィンドウ幅変更）に追従。
   if (window.ResizeObserver) {

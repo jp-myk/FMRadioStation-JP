@@ -1,4 +1,8 @@
+# 起動: docker compose up -d / 停止: docker compose down
+# .env に COMPOSE_PROFILES=vibevoice と書くと、VibeVoice のサーバーも同じコマンドで起動・停止する
+# （INSTALL_VIBEVOICE=1 scripts/install_models.sh が書き込む）。--profile を付けると .env の指定は無視される。
 services:
+  # Web UI とチューナーを取り合うので、既定では起動しない（docker compose up -d radio-scheduler）。
   radio-scheduler:
     profiles: [cli]
     build:
@@ -22,7 +26,6 @@ services:
     restart: unless-stopped
 
   radio-webui:
-    profiles: [web]
     build:
       context: .
       dockerfile: DockerFile
@@ -33,6 +36,8 @@ services:
       # （イメージ非同梱。scripts/install_models.sh で data/models に取得する）。
       SPEECH_CPP_BIN: /usr/local/bin/speech
       MODELS_DIR: /app/data/models
+      # 話者推定付きの字幕（VibeVoice）のサーバー。Web UI の「詳細設定」で選ぶと使う。
+      AUDIO_CPP_URL: http://audio-cpp:8080
     command:
       - radio-webui
     volumes:
@@ -45,4 +50,27 @@ services:
       # macOS の Control Center/AirPlay Receiver が 5000 番を使うことがあるため、
       # ホスト側は 5001 番に公開する（コンテナ内の Uvicorn は 5000 番）。
       - "5001:5000"
+    restart: unless-stopped
+
+  # 話者推定付き ASR（VibeVoice-ASR-Streaming-7B）のサーバー。VRAM 8GB の NVIDIA GPU と
+  # NVIDIA Container Toolkit が必要。モデルは INSTALL_VIBEVOICE=1 scripts/install_models.sh で取得する。
+  # GPU の無い環境では起動に失敗するため、profile で分けて .env で有効にする。
+  # 起動しただけではモデルを読み込まない（config/audio_cpp_server.json の lazy_load）。
+  audio-cpp:
+    profiles: [vibevoice]
+    image: ghcr.io/0xshug0/audio.cpp:0.9.9-full-cuda12@sha256:46247936bdf79043995beb96eb15fe9de46a24e47b6dc695b52e0c4c801d04e9
+    command: [server, --config, /config/audio_cpp_server.json]
+    volumes:
+      - ./data/models/audio.cpp:/models:ro
+      - ./config/audio_cpp_server.json:/config/audio_cpp_server.json:ro
+    ports:
+      # 認証が無いので、このマシンの中からだけ使えるようにする（Docker を使わない radio-webui 用）。
+      - "127.0.0.1:8080:8080"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     restart: unless-stopped

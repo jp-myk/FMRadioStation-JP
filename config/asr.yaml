@@ -1,14 +1,19 @@
 # ASR（音声認識）モデルの設定（asr_core が読み込む）
 # model: で使うモデルを選択。models: に各モデルのプロファイルを定義する。
 #
-# 推論はすべて speech.cpp（https://github.com/nyosegawa/speech.cpp）の常駐ワーカーで行う。
+# Web UI の「詳細設定」で選んだモデル（data/settings.json）があれば、model: より優先する。
+#
+# 推論は speech.cpp（https://github.com/nyosegawa/speech.cpp）の常駐ワーカーで行う。
+# 話者推定付きの vibevoice-asr-streaming-7b だけは audio.cpp のサーバーを使う（docs/asr_models.md）。
 #   バイナリ … scripts/install_speech_cli.sh で導入（env SPEECH_CPP_BIN で上書き可）
 #   モデル   … scripts/install_models.sh で data/models/speech.cpp/ に取得
 #              （MODELS_DIR で一括変更、env SPEECH_CPP_MODEL で GGUF を直接指定可）
 #
 # プロファイルの項目:
-#   backend  … speech_cpp
+#   backend  … speech_cpp | audio_cpp（サーバーの URL は env AUDIO_CPP_URL）
 #   filename … GGUF のパス（data/models からの相対）。speech.cpp 用に変換されたものだけが使える。
+#   label / description / speakers
+#            … 「詳細設定」画面での表示名・説明・話者を表示するか（省略可。既定は config.py）
 #   language … BCP-47 タグ（ja など）または auto（自動判定）
 #   options  … speech.cpp の要求オプション。`speech info <GGUF>` で一覧できる。
 asr:
@@ -42,5 +47,10 @@ asr:
       backend: speech_cpp
       filename: speech.cpp/Qwen3-ASR-1.7B-Q8_0.gguf
       language: auto               # 日本語に固定するなら ja
+      options:
+        prompt: ""                 # 出てきそうな固有名詞・用語
+    vibevoice-asr-streaming-7b:    # 多言語・話者推定付き（Microsoft）。VRAM 8GB の NVIDIA GPU が必要
+      backend: audio_cpp
+      filename: audio.cpp/vibevoice-asr-streaming-7b-q4_k.gguf
       options:
         prompt: ""                 # 出てきそうな固有名詞・用語

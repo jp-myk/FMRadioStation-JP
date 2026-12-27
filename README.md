@@ -16,11 +16,18 @@ A Web UI lets you browse and play every station from your browser, and schedule 
 |:---:|:---:|:---:|
 | ![On Air](images/radio_on_air.png) | ![Program Guide](images/radio_programs.png) | ![Reservations](images/radio_reservations.png) |
 
+| Recordings (playback, subtitles) | Settings (choose the speech recognition model) | Subtitles in a small window (Picture-in-Picture) |
+|:---:|:---:|:---:|
+| ![Recordings](images/radio_recorded.png) | ![Settings](images/radio_settings.png) | ![Picture-in-Picture](images/radio_pip.png) |
+
+<sub>Program names are pixelated. The subtitles and recordings shown are made-up examples.</sub>
+
 ## Key Features
 
 - **📻 Works without internet** — Reception is done entirely by the SDR device over the airwaves, not by streaming. As long as the radio signal reaches your antenna, you can **listen and record even with no Wi‑Fi / internet connection**. The "On Air" page lists every station with a play button regardless of connectivity; only the Radiko program guide (titles/schedule) needs internet, and its absence simply hides the program names — playback and recording keep working.
 - **🗓️ Program-based scheduled recording** via the Radiko program guide (when online).
 - **📝 Automatic subtitles** for live playback and recordings using on-device speech recognition (optional).
+- **🪟 Subtitles in a small window (Picture-in-Picture)** — keep reading live subtitles while you use other tabs or apps.
 
 ## Required Hardware
 
@@ -85,7 +92,7 @@ mkdir -p log recordings data
 echo '{"scheduled": [], "in_progress": [], "completed": []}' > data/state.json
 
 # Build the image
-docker compose --profile web build  # if you want to use web-ui
+docker compose build
 ```
 
 ### Running Locally
@@ -181,7 +188,11 @@ You do not need to run `source .venv/bin/activate` when using `uv run ...`; uv a
 
 ### Speech Recognition Models (for auto-subtitles)
 
-The Web UI's auto-subtitle feature uses models placed under `data/models/`. All ASR models run on [speech.cpp](https://github.com/nyosegawa/speech.cpp); pick one with `model:` in `config/asr.yaml`.
+The Web UI's auto-subtitle feature uses models placed under `data/models/`. Choose the model in the Web UI under 詳細設定 (Settings) → 字幕設定 (Subtitles). No restart is needed and playback keeps going. Only one model is in memory at a time: changing it unloads the current model before loading the new one. Until you choose one there, `model:` in `config/asr.yaml` is used.
+
+<img src="images/radio_settings.png" alt="Choosing the speech recognition model on the settings page" width="640">
+
+The models run on [speech.cpp](https://github.com/nyosegawa/speech.cpp), except [VibeVoice](#subtitles-with-speaker-numbers-vibevoice-optional), which tells speakers apart and uses audio.cpp.
 
 | File | Model key | Notes |
 |---|---|---|
@@ -204,6 +215,22 @@ GGUF files made for parakeet.cpp or llama.cpp do not work with speech.cpp. If yo
 
 The models are mounted into the container via `./data:/app/data` (not baked into the image). Override the directory with `MODELS_DIR`, or individual paths with `SILERO_VAD_ONNX` / `SPEECH_CPP_MODEL`. If the model selected in `config/asr.yaml` is absent, recording/playback still works — only subtitles are disabled.
 
+#### Subtitles with Speaker Numbers (VibeVoice, optional)
+
+With `vibevoice-asr-streaming-7b`, each subtitle line starts with a speaker number, such as `話者0：こんばんは。`. This also applies to subtitles generated for recordings. It needs an **NVIDIA GPU with 8 GB of VRAM**, Docker, and the NVIDIA Container Toolkit. It uses up to about 7.3 GB of GPU memory, so close other programs that use the same GPU.
+
+<img src="images/radio_speakers.png" alt="Subtitles with speaker numbers 0 and 1" width="640">
+
+```bash
+# Also download this model (5.86 GB), then start its server (7.7 GB image) and the Web UI together
+INSTALL_VIBEVOICE=1 ./scripts/install_models.sh
+docker compose up -d
+```
+
+The script writes `COMPOSE_PROFILES=vibevoice` to `.env`. From then on, `docker compose up -d` and `docker compose down` also cover this server. To stop using it, run `docker compose down` and then delete that line.
+
+Then select VibeVoice in the settings page. Starting the server does not load the model by itself. If you run the Web UI locally, start only the server with `docker compose up -d audio-cpp`. Subtitles appear a few seconds late. The numbers are estimated from voices, and the same person's number can change during a long broadcast.
+
 #### ASR runtime (local runs only)
 
 The Docker image already contains the `speech` command. **When running locally without Docker, install it:**
@@ -214,7 +241,7 @@ The Docker image already contains the `speech` command. **When running locally w
 
 On x86-64 Linux and Apple silicon macOS this downloads the official speech.cpp binary and checks its SHA-256. Elsewhere it builds from source, which needs `git`, a C++17 compiler and `cmake` (a `cmake` wheel is fetched via `uv` if it is missing). The Web UI auto-detects the result at `.cache/speech.cpp/bin/speech`; to use another build, export `SPEECH_CPP_BIN`.
 
-On Linux the script picks the Vulkan build when the Vulkan loader is installed, and the CPU build otherwise (`SPEECH_BUILD=cpu|vulkan|source` overrides it). With `device: auto` in `config/asr.yaml`, a usable GPU is preferred. In our measurements an RTX 2060 SUPER was 3 to 8 times faster than the CPU, while an integrated GPU ran at about half the CPU's speed. If you only have an integrated GPU, try `device: cpu` as well. The Docker image runs on the CPU.
+On Linux the script picks the Vulkan build when the Vulkan loader is installed, and the CPU build otherwise (`SPEECH_BUILD=cpu|vulkan|source` overrides it). With `device: auto` in `config/asr.yaml`, a usable GPU is preferred. In our measurements a discrete GPU was 3 to 8 times faster than the CPU, while an integrated GPU ran at about half the CPU's speed. If you only have an integrated GPU, try `device: cpu` as well. The Docker image runs on the CPU.
 
 See [docs/asr_models.md](docs/asr_models.md) for the models and how to migrate from earlier versions, and [docs/asr_benchmark.md](docs/asr_benchmark.md) for speed and accuracy measurements (both in Japanese).
 
@@ -228,13 +255,19 @@ The CLI scheduler and Web UI both occupy the same SDR device, so run **only one 
 
 ```bash
 # Start
-docker compose --profile web up -d
+docker compose up -d
 
 # Stop
-docker compose --profile web down
+docker compose down
 ```
 
-After starting, open `http://localhost:5001` in your browser.
+If you installed [VibeVoice](#subtitles-with-speaker-numbers-vibevoice-optional), its server starts and stops together with the Web UI. Do not add `--profile`: it overrides `.env` and leaves that server out.
+
+After starting, open `http://localhost:5001` in your browser. From a phone on the same LAN, open `http://<PC IP>:5001`.
+
+<img src="images/radio_mobile.png" alt="The On Air page at phone width" width="260">
+
+The player waits up to 10 minutes for playback to start. If the connection drops, it reconnects by itself until you press stop, and gives up after 10 minutes without a connection.
 
 To run locally:
 
@@ -242,14 +275,22 @@ To run locally:
 uv run radio-webui
 ```
 
+#### Subtitles in a small window (Picture-in-Picture)
+
+Press 小窓で表示 (icon only on phones) in the now-playing bar to move the station, program title and subtitles into a small window. The window is display-only: stop playback or toggle subtitles on the original page. Closing the window does not stop playback.
+
+<img src="images/radio_pip.png" alt="Subtitles shown in a small window" width="640">
+
+It also works over plain HTTP on your LAN (`http://<PC IP>:5001`). It has been tested in desktop Chrome, but not yet on real Android or iPhone devices. The button is hidden in browsers without video Picture-in-Picture.
+
 ### CLI Scheduler Mode (Headless automatic recording)
 
 ```bash
 # Start (specify target stations with --stations)
-docker compose --profile cli up -d
+docker compose up -d radio-scheduler
 
 # Stop
-docker compose --profile cli down
+docker compose down radio-scheduler
 ```
 
 The default recording station is `FMT`. To change it, edit the `command` section in `docker-compose.yaml`.
@@ -310,6 +351,7 @@ FMRadioStation-JP/
 ├── config/                        # Runtime YAML (tunnels/asr/vad)
 ├── scripts/                       # Model/CLI install helpers (install_models.sh, install_speech_cli.sh)
 ├── docs/                          # design, REST API, ASR models and benchmarks
+├── images/                        # Screenshots used in the README and docs
 ├── tests/                         # pytest suite
 ├── data/                          # Models (data/models) + state.json (mounted, not baked in)
 ├── log/                           # Log output directory
