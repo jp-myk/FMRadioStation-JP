@@ -43,3 +43,7 @@ class ASRBackend(ABC):
         イベントループを塞がないようにする。
         """
         raise NotImplementedError
+
+    def release(self) -> None:
+        """解放が済んだことまで確かめる ``close``。確かめられなければ例外を送出する。"""
+        self.close()

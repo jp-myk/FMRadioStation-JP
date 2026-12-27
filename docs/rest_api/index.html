@@ -499,6 +499,15 @@
                 1
               ]
             }
+          },
+          {
+            "name": "client",
+            "in": "query",
+            "description": "再生画面を見分ける任意の文字列。同じ値で接続し直すと、前の配信が残っていても\n409 にせず、それを止めて引き継ぐ。\n",
+            "schema": {
+              "type": "string",
+              "default": ""
+            }
           }
         ],
         "responses": {
@@ -640,6 +649,106 @@
         }
       }
     },
+    "/api/settings/asr": {
+      "get": {
+        "tags": [
+          "asr"
+        ],
+        "summary": "音声認識モデルの選択状態と一覧を取得する",
+        "operationId": "getAsrSettings",
+        "responses": {
+          "200": {
+            "description": "選択中のモデルと、選べるモデルの一覧",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsrSettingsResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "音声認識を利用できない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "asr"
+        ],
+        "summary": "音声認識モデルを変更する",
+        "description": "今のモデルを解放してから、新しいモデルを裏で読み込む（同時に載るモデルは 1 つ）。\n完了は GET の `state` が `switching` でなくなったことで分かる。失敗すると元のモデルに\n戻り、`error` に理由が入る。選択は保存され、再起動後も使われる。\n",
+        "operationId": "setAsrSettings",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "model"
+                ],
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "example": "parakeet-tdt-0.6b-ja"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "切り替えを開始した",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsrSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "一覧にないモデル",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "モデルが未取得、録音の字幕を生成中、または切り替え中",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "音声認識を利用できない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/transcript/{station_id}": {
       "get": {
         "tags": [
@@ -681,6 +790,7 @@
                       "segments": [
                         {
                           "segment_id": 0,
+                          "speaker": "0",
                           "text": "おはようございます",
                           "t_start": 0.5,
                           "t_end": 2.3
@@ -1265,6 +1375,75 @@
           }
         }
       },
+      "AsrSettingsResponse": {
+        "type": "object",
+        "required": [
+          "model",
+          "state",
+          "switching_to",
+          "error",
+          "busy",
+          "models"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "選択中のモデル",
+            "example": "haas-ja-v1.5"
+          },
+          "state": {
+            "type": "string",
+            "description": "`unloaded`（未読み込み。使うときに読み込む）、`loading`（読み込み中）、`switching`（切り替え中）、`ready`\n"
+          },
+          "switching_to": {
+            "type": "string",
+            "nullable": true,
+            "description": "切り替え先のモデル（切り替え中だけ）"
+          },
+          "error": {
+            "type": "string",
+            "nullable": true,
+            "description": "直近の切り替えや読み込みに失敗した理由"
+          },
+          "busy": {
+            "type": "boolean",
+            "description": "録音の字幕を生成中で、変更できないか"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "label",
+                "description",
+                "speakers",
+                "unavailable_reason"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "speakers": {
+                  "type": "boolean",
+                  "description": "話者番号を表示できるか"
+                },
+                "unavailable_reason": {
+                  "type": "string",
+                  "nullable": true,
+                  "description": "使えない理由（使えるときは null）"
+                }
+              }
+            }
+          }
+        }
+      },
       "AsrSetRequest": {
         "type": "object",
         "required": [
@@ -1325,6 +1504,7 @@
         "type": "object",
         "required": [
           "segment_id",
+          "speaker",
           "text",
           "t_start",
           "t_end"
@@ -1334,9 +1514,15 @@
             "type": "integer",
             "description": "セグメントのゼロ始まり通し番号"
           },
+          "speaker": {
+            "type": "string",
+            "nullable": true,
+            "description": "話者番号（ゼロ始まり）。話者を推定しないモデルでは null",
+            "example": "0"
+          },
           "text": {
             "type": "string",
-            "description": "認識テキスト",
+            "description": "認識テキスト（話者番号は含まない）",
             "example": "おはようございます"
           },
           "t_start": {

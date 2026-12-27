@@ -25,6 +25,7 @@ document.addEventListener('turbo:visit', showLoader);
 document.addEventListener('turbo:load', hideLoader);
 
 // data-turbo="false" のフォーム（ネイティブ送信＝フルリロード）向け。
-document.addEventListener('submit', showLoader);
+// 画面の中で処理するフォーム（preventDefault 済み）では、消すきっかけがないので出さない。
+document.addEventListener('submit', (e) => { if (!e.defaultPrevented) showLoader(); });
 window.addEventListener('pageshow', hideLoader);
 window.addEventListener('load', hideLoader);

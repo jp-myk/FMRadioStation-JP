@@ -7,6 +7,8 @@
 #     - parakeet-tdt-0.6b-ja             日本語（0.66GB）
 #     - nemotron-3.5-asr-streaming-0.6b  多言語（0.68GB）
 #     - qwen3-asr-1.7b                   多言語（2.18GB）
+#   data/models/audio.cpp/*.gguf  audio.cpp の変換済み GGUF（Q4_K、Hugging Face の audio-cpp/*-GGUF）
+#     - vibevoice-asr-streaming-7b       多言語・話者推定付き（5.86GB。既定では取得しない）
 #
 # GGUF をサブディレクトリに分けるのは、parakeet.cpp / llama.cpp 用の旧 GGUF と形式が異なり、
 # 同名のファイル（Qwen3-ASR-1.7B-Q8_0.gguf）もあるため。
@@ -17,20 +19,26 @@
 # 環境変数で上書き可:
 #   MODELS_DIR          出力先（既定 <repo>/data/models。config の MODELS_DIR と共有）
 #   SILERO_VAD_URL      silero_vad.onnx の取得元 URL
-#   HF_BASE             GGUF の取得元（既定 https://huggingface.co/sakasegawa）
+#   HF_BASE             speech.cpp 用 GGUF の取得元（既定 https://huggingface.co/sakasegawa）
+#   AUDIO_CPP_HF_BASE   audio.cpp 用 GGUF の取得元（既定 https://huggingface.co/audio-cpp）
 #   INSTALL_HAAS / INSTALL_PARAKEET_JA / INSTALL_NEMOTRON / INSTALL_QWEN_ASR
 #                       各モデルを取得するか（既定 1。0 でスキップ）
+#   INSTALL_VIBEVOICE   vibevoice-asr-streaming-7b を取得するか（既定 0。1 で取得）。取得したら .env に
+#                       COMPOSE_PROFILES=vibevoice を書き、docker compose up -d で一緒に起動させる
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/data/models}"
 GGUF_DIR="${MODELS_DIR}/speech.cpp"
+AUDIO_CPP_DIR="${MODELS_DIR}/audio.cpp"
 HF_BASE="${HF_BASE:-https://huggingface.co/sakasegawa}"
+AUDIO_CPP_HF_BASE="${AUDIO_CPP_HF_BASE:-https://huggingface.co/audio-cpp}"
 SILERO_VAD_URL="${SILERO_VAD_URL:-https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx}"
 VAD_OUT="${MODELS_DIR}/silero_vad.onnx"
+ENV_FILE="${REPO_ROOT}/.env"
 
 command -v curl >/dev/null 2>&1 || { echo "curl が必要です。" >&2; exit 1; }
-mkdir -p "${GGUF_DIR}"
+mkdir -p "${GGUF_DIR}" "${AUDIO_CPP_DIR}"
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -40,10 +48,11 @@ sha256_of() {
   fi
 }
 
-# install_gguf <有効フラグ> <表示名> <リポジトリ> <リビジョン> <ファイル名> <SHA-256>
+# install_gguf <有効フラグ> <表示名> <リポジトリ> <リビジョン> <ファイル名> <SHA-256> [<取得元> <保存先>]
 install_gguf() {
   local enabled="$1" name="$2" repo="$3" rev="$4" file="$5" expected="$6"
-  local out="${GGUF_DIR}/${file}" actual
+  local base="${7:-${HF_BASE}}" dir="${8:-${GGUF_DIR}}" actual
+  local out="${dir}/${file}"
   if [ "${enabled}" = "0" ]; then
     echo "[install] skip ${name} (disabled)"
     return
@@ -53,7 +62,7 @@ install_gguf() {
     return
   fi
   echo "[install] downloading ${name} → ${out}"
-  curl -fL --retry 3 -C - -o "${out}.part" "${HF_BASE}/${repo}/resolve/${rev}/${file}"
+  curl -fL --retry 3 -C - -o "${out}.part" "${base}/${repo}/resolve/${rev}/${file}"
   actual="$(sha256_of "${out}.part")"
   if [ "${actual}" != "${expected}" ]; then
     rm -f "${out}.part"
@@ -92,5 +101,24 @@ install_gguf "${INSTALL_QWEN_ASR:-1}" qwen3-asr-1.7b \
   Qwen3-ASR-1.7B-Q8_0.gguf \
   5f219b78a1d9c3b9e97da27708b36f8a0bc1bfc1650b541c0a6dbaf87c9a62d0
 
+# 3) ASR（話者推定付き）: audio.cpp の GGUF
+install_gguf "${INSTALL_VIBEVOICE:-0}" vibevoice-asr-streaming-7b \
+  VibeVoice-ASR-Streaming-7B-GGUF f1c45856434b200afc049a57d1c986e8d30052db \
+  vibevoice-asr-streaming-7b-q4_k.gguf \
+  ab0be81dd7522903ab0b9dd2bfdb4c08ab59debe84f0c1231642fd5188de47f6 \
+  "${AUDIO_CPP_HF_BASE}" "${AUDIO_CPP_DIR}"
+
+# docker compose up -d / down に VibeVoice のサーバーを含める
+if [ "${INSTALL_VIBEVOICE:-0}" != "0" ]; then
+  if ! grep -qs '^COMPOSE_PROFILES=' "${ENV_FILE}"; then
+    # 末尾に改行の無いファイルでも、前の行とつながらないようにする
+    if [ -s "${ENV_FILE}" ] && [ -n "$(tail -c1 "${ENV_FILE}")" ]; then echo >> "${ENV_FILE}"; fi
+    echo "COMPOSE_PROFILES=vibevoice" >> "${ENV_FILE}"
+    echo "[install] ${ENV_FILE} に COMPOSE_PROFILES=vibevoice を書きました"
+  elif ! grep -q '^COMPOSE_PROFILES=.*vibevoice' "${ENV_FILE}"; then
+    echo "[install] ${ENV_FILE} の COMPOSE_PROFILES に vibevoice を足してください（カンマ区切り）" >&2
+  fi
+fi
+
 echo "[install] done. models in ${MODELS_DIR}:"
-ls -la "${MODELS_DIR}" "${GGUF_DIR}"
+ls -la "${MODELS_DIR}" "${GGUF_DIR}" "${AUDIO_CPP_DIR}"

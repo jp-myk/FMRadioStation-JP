@@ -1,0 +1,27 @@
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "backend": "cuda",
+  "threads": 4,
+  "lazy_load": true,
+  "max_loaded_models": 1,
+  "idle_unload_ms": 300000,
+  "busy_timeout_ms": 0,
+  "live_ingest": {
+    "idle_timeout_ms": 30000,
+    "total_timeout_ms": 0,
+    "max_body_bytes": 0
+  },
+  "models": [
+    {
+      "id": "vibevoice-asr-streaming-7b",
+      "family": "vibevoice_asr_streaming",
+      "path": "/models/vibevoice-asr-streaming-7b-q4_k.gguf",
+      "task": "asr",
+      "mode": "streaming",
+      "session_options": {
+        "vibevoice_asr_streaming.max_history_steps": "4096"
+      }
+    }
+  ]
+}

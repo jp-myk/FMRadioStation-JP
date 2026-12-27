@@ -47,7 +47,7 @@ _VAD = _load_vad_config()
 
 # config/asr.yaml が無い／読めないときの組み込み既定値（キーは asr.yaml と対応）。
 # model: 使用モデル名（models のキー）。device / threads: speech.cpp の実行デバイスと CPU スレッド数。
-# models: モデルごとのプロファイル。filename は MODELS_DIR からの相対パス、language は
+# models: モデルごとのプロファイル。label / description / speakers は設定画面の表示用、filename は MODELS_DIR からの相対パス、language は
 # BCP-47 タグか auto、options は speech.cpp の要求オプション。
 _ASR_DEFAULTS = {
     "model": "haas-ja-v1.5",
@@ -58,24 +58,39 @@ _ASR_DEFAULTS = {
     "models": {
         "haas-ja-v1.5": {
             "backend": "speech_cpp",
+            "label": "Haas ja v1.5",
+            "description": "日本語専用・句読点つき。軽くて速い",
             "filename": "speech.cpp/Haas-629M-ja-v1.5-Q8_0.gguf",
             "language": "ja",
             "options": {"transcript_mode": "verbatim"},
         },
         "parakeet-tdt-0.6b-ja": {
             "backend": "speech_cpp",
+            "label": "Parakeet TDT 0.6B ja",
+            "description": "日本語専用。軽くて速い",
             "filename": "speech.cpp/parakeet-tdt_ctc-0.6B-ja-Q8_0.gguf",
             "language": "ja",
         },
         "nemotron-3.5-asr-streaming-0.6b": {
             "backend": "speech_cpp",
+            "label": "Nemotron 3.5 ASR 0.6B",
+            "description": "多言語。軽い",
             "filename": "speech.cpp/nemotron-3.5-asr-streaming-0.6B-Q8_0.gguf",
             "language": "ja",
         },
         "qwen3-asr-1.7b": {
             "backend": "speech_cpp",
+            "label": "Qwen3-ASR 1.7B",
+            "description": "多言語。ほかの軽いモデルより時間がかかる",
             "filename": "speech.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
             "language": "auto",
+        },
+        "vibevoice-asr-streaming-7b": {
+            "backend": "audio_cpp",
+            "label": "VibeVoice ASR Streaming 7B",
+            "description": "多言語。誰が話したかを番号で表示する。字幕は数秒遅れる。VRAM 8GB の NVIDIA GPU が必要",
+            "speakers": True,
+            "filename": "audio.cpp/vibevoice-asr-streaming-7b-q4_k.gguf",
         },
     },
 }
@@ -103,6 +118,8 @@ def _load_asr_config() -> dict:
             cfg["models"][name] = {**cfg["models"].get(name, {}), **(profile or {})}
     except (OSError, yaml.YAMLError):
         pass
+    if cfg["model"] not in cfg["models"]:
+        cfg["model"] = _ASR_DEFAULTS["model"]
     return cfg
 
 
@@ -114,6 +131,16 @@ def _asr_profile(model: str) -> dict:
     return _ASR["models"].get(model) or _ASR["models"][_ASR_DEFAULTS["model"]]
 
 
+def asr_model_names() -> list[str]:
+    """選べるモデル名（プロファイルの定義順）。"""
+    return list(_ASR["models"])
+
+
+def asr_model_profile(model: str) -> dict:
+    """モデルのプロファイルの写し。"""
+    return dict(_asr_profile(model))
+
+
 # VAD（onnx）・ASR（gguf）の両モデルを置く単一ディレクトリ。
 # 既定はリポジトリ直下（コンテナでは /app）の data/models。GGUF はイメージに焼かず
 # ./data をマウントして供給する設計のため、小さな VAD onnx も同じ data/models に揃える。
@@ -121,15 +148,15 @@ def _asr_profile(model: str) -> dict:
 _DEFAULT_MODELS_DIR = str(paths.models_dir())
 
 
-def _resolve_model_path(filename: str) -> str:
+def _resolve_model_path(filename: str, backend: str) -> str:
     """ASR モデル（gguf）のパスを ``filename`` から解決して返す。
 
-    SPEECH_CPP_MODEL があればそれを優先（モデル名に依らず明示パスを使う）。無ければ
+    speech.cpp のモデルでは SPEECH_CPP_MODEL を優先（モデル名に依らず明示パスを使う）。無ければ
     data/models/<filename> を使うが、ファイルが実在する時だけパスを返し、不在なら "" を返す。
     これにより未配置時は ASR を graceful に無効化する。
     """
     env = os.environ.get("SPEECH_CPP_MODEL")
-    if env:
+    if env and backend == "speech_cpp":
         return env
     if not filename:
         return ""
@@ -199,6 +226,13 @@ class ASRConfig:
     speech_options: dict | None = None  # モデル別の要求オプション（transcript_mode, prompt など）
     asr_timeout_sec: float = 120.0  # 1 セグメント推論・モデル読み込みそれぞれの上限
 
+    # --- audio_cpp バックエンド（audio.cpp サーバーへの連続認識） ---
+    # モデル（speech_model）はサーバーが読む。こちらでは配置済みかどうかの判定にだけ使う。
+    audio_cpp_url: str = field(
+        default_factory=lambda: os.environ.get("AUDIO_CPP_URL") or "http://127.0.0.1:8080"
+    )
+    live_max_backlog_sec: float = 60.0  # 送信待ちの音声がこれを超えたら古い分を捨てる
+
     # --- VAD モデル ---
     vad_model_path: str = field(
         default_factory=lambda: os.environ.get(
@@ -213,13 +247,18 @@ class ASRConfig:
         if self.backend is None:
             self.backend = profile.get("backend", "speech_cpp")
         if self.speech_model is None:
-            self.speech_model = _resolve_model_path(profile.get("filename", ""))
+            self.speech_model = _resolve_model_path(profile.get("filename", ""), self.backend)
         if self.speech_language is None:
             self.speech_language = profile.get("language") or ""
         if self.speech_options is None:
             self.speech_options = dict(profile.get("options") or {})
 
     # --- 派生値 ---
+    @property
+    def is_continuous(self) -> bool:
+        """True なら、発話ごとに区切らず音声を流し続けて認識する（話者番号を保つため）。"""
+        return self.backend == "audio_cpp"
+
     @property
     def frame_sec(self) -> float:
         """Duration of one VAD frame in seconds."""

@@ -24,18 +24,33 @@
 | `parakeet-tdt-0.6b-ja` | 日本語 | 0.66GB | CC-BY-4.0 | 旧既定モデル |
 | `nemotron-3.5-asr-streaming-0.6b` | 多言語 | 0.68GB | OpenMDW-1.1 | 日本語以外も認識できる |
 | `qwen3-asr-1.7b` | 多言語 | 2.18GB | Apache-2.0 | 出てきそうな用語を `prompt` で渡せる。ほかより重い |
+| `vibevoice-asr-streaming-7b` | 多言語 | 5.86GB | MIT | 話者の番号つき。VRAM 8GB の NVIDIA GPU と専用サーバーが必要（[下記](#話者を区別するモデルvibevoice)） |
 
 ライセンスは配布元の表記（2026-12-27 確認）。配布元:
 [Haas-ja-v1.5](https://huggingface.co/third-intelligence/Haas-ja-v1.5) /
 [Parakeet](https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja) /
 [Nemotron](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) /
 [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)。
-GGUF は [sakasegawa](https://huggingface.co/sakasegawa) の Q8_0 版を使い、取得するリビジョンは
+VibeVoice は [本家](https://huggingface.co/microsoft/VibeVoice-ASR-Streaming-7B) と [GGUF](https://huggingface.co/audio-cpp/VibeVoice-ASR-Streaming-7B-GGUF)（q4_k）。
+ほかの GGUF は [sakasegawa](https://huggingface.co/sakasegawa) の Q8_0 版を使い、取得するリビジョンは
 `scripts/install_models.sh` で固定している。
 
 ## モデルの切り替えと設定
 
-`config/asr.yaml` の `model:` を書き換え、Web UI を再起動する。
+Web UI の「詳細設定」→「字幕設定」で選んで「変更」を押す。再起動は要らない。
+
+<img src="../images/radio_settings.png" alt="字幕設定でモデルを選ぶ画面" width="640">
+
+- 今のモデルを解放し終えてから、新しいモデルを読み込む。2 つが同時にメモリに載ることはない。
+  解放を確かめられないとき（VibeVoice のサーバーが応答しないなど）は変更を中止し、画面に理由を出す。
+  その場合は `docker compose restart audio-cpp` でサーバーを再起動してから、もう一度変更する。
+- 再生中に変更しても音声は止まらず、それまでの字幕も残る。
+- 録音の字幕を生成している間は変更できない。取得していないモデルは選べない。
+- 読み込みに失敗すると、元のモデルに戻って理由を表示する。
+- 選択は `data/settings.json` に保存され、`config/asr.yaml` の `model:` より優先される。
+- 5 分使わないとモデルを解放し、次に使うときに読み込み直す。
+
+画面で一度も選んでいなければ `config/asr.yaml` の `model:` を使う。変えたら Web UI を再起動する。
 
 ```yaml
 asr:
@@ -57,10 +72,33 @@ Haas-ja-v1.5 の `options:` で主に使うもの:
 
 モデルごとの全オプションは `speech info <GGUF>` で表示できる。
 
+## 話者を区別するモデル（VibeVoice）
+
+`vibevoice-asr-streaming-7b` は、認識と同時に話者を推定する。字幕は `話者0：こんばんは。` の形になり、
+API の `speaker` にも番号が入る。番号はモデルが付けた値で、0 から始まる。導入手順は
+[README](../README.ja.md#話者を区別する字幕vibevoice任意) を参照。
+
+<img src="../images/radio_speakers.png" alt="話者の番号がついた字幕（内容は説明用）" width="640">
+
+speech.cpp が対応していないため、[audio.cpp](https://github.com/0xShug0/audio.cpp) のサーバーを別の
+コンテナ（`docker-compose.yaml` の `audio-cpp`）で動かす。ほかのモデルと違い、VAD で区切らずに音声を
+流し続ける。
+
+- 約 3 秒ごとにまとめて結果が出るので、字幕は数秒遅れる。
+- 結果に時刻が付かない。録音の字幕の時刻は、送った音声の位置から求めた約 3 秒単位の目安になる。
+- 同時に扱える音声は 1 本。録音の字幕を生成している間、ライブ字幕は待つ。
+- `[Noise]` のような音の印は、字幕には出さない。
+- 過去の文脈は最大 4096 ステップ（発話約 10 分）まで使う。`config/audio_cpp_server.json` の
+  `max_history_steps` を小さくすると、GPU メモリの使用量が減る。
+- サーバーは `docker compose up -d` で Web UI と一緒に起動する（`.env` の `COMPOSE_PROFILES=vibevoice`）。
+  起動しただけではモデルを読み込まない。
+- サーバーに認証はない。このマシンの中からだけ接続できるようにしてある。
+- 別の場所のサーバーを使う場合は、環境変数 `AUDIO_CPP_URL` で URL を指定する。
+
 ## 旧構成からの移行手順
 
 1. ランタイムとモデルを入れる。Docker ではランタイムがイメージに入るので、1 行目の代わりに
-   `docker compose --profile web build` を実行する。
+   `docker compose build` を実行する。
 
    ```bash
    ./scripts/install_speech_cli.sh
@@ -104,7 +142,8 @@ Haas-ja-v1.5 の `options:` で主に使うもの:
 
 ## 既知の制約
 
+- VibeVoice は、短い発話や雑音の多い音声を外国語として認識することがある（[測定結果](asr_benchmark.md#vibevoice話者の推定)）。
 - Haas と Parakeet は、複数の文を含む長い区間で文を丸ごと落とすことがある。文が欠ける場合は、
   `config/vad.yaml` の `max_speech_duration_s` か `min_silence_duration_ms` を小さくして区間を短くする。
-- Docker イメージは CPU 版で、GPU は使わない。
+- Web UI の Docker イメージは CPU 版で、GPU は使わない（VibeVoice のサーバーは GPU を使う）。
 - 実放送の受信音声では、動作と認識精度をまだ確認していない。

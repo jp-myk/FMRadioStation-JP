@@ -6,6 +6,7 @@ recordings/
 log/
 data/
 state.json
+.env
 
 # Python/cache artifacts
 __pycache__/
